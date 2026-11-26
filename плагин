@@ -1,0 +1,2921 @@
+import base64
+import json
+import os
+import re
+import threading
+import time
+import traceback
+
+import requests
+from java import dynamic_proxy, jarray, jint, jfloat, jbyte
+from java.lang import Runnable
+from android.app import Dialog
+from android.content import Intent, DialogInterface, ClipData, ClipboardManager, Context
+from android.graphics import Color, Typeface, BitmapFactory, Rect, Bitmap, Canvas, Paint, Path, RectF
+from android.graphics.drawable import GradientDrawable, ColorDrawable
+from android.os import Handler, Looper, Build
+Build_VERSION = Build.VERSION
+from android.text import Html, TextWatcher
+from android.view import View, Gravity, ViewTreeObserver, WindowManager
+from android.view.animation import DecelerateInterpolator, AccelerateInterpolator, OvershootInterpolator, AccelerateDecelerateInterpolator
+from android.animation import ValueAnimator
+from android.widget import (FrameLayout, LinearLayout, TextView, EditText, ScrollView,
+                            HorizontalScrollView, ImageView, Toast)
+from org.telegram.messenger import ApplicationLoader
+from base_plugin import BasePlugin, MethodHook
+from ui.settings import Header, Input, Selector, Switch, Text
+from ui.bulletin import BulletinHelper
+from hook_utils import find_class
+from client_utils import get_last_fragment
+
+try:
+    from ui.settings import Divider
+except Exception:
+    Divider = None
+
+__id__ = "ai_assistant_floating"
+__name__ = "AI Ассистент"
+__description__ = "Плавающая кнопка + умный чат с ИИ. Умеет менять профиль, писать людям, выполнять действия и создавать плагины."
+__author__ = "AI Assistant"
+__version__ = "2.8.0"
+__icon__ = "pixelcamera/13"
+__min_version__ = "12.5.1"
+
+OWN_ID = "ai_assistant_floating"
+PROTECTED_IDS = {OWN_ID}
+REQ_PICK = 7742
+REQ_ATTACH = 7743
+TEXT_EXT = {"txt", "md", "py", "plugin", "json", "csv", "log", "xml", "html", "htm", "js", "ts", "kt", "java",
+            "yml", "yaml", "ini", "cfg", "conf", "sh", "sql", "css", "c", "cpp", "h", "cs", "go", "rs", "php", "rb", "toml", "tsv"}
+
+# (название, тип, endpoint, модель по умолчанию)
+PROVIDERS = [
+    ("OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini"),
+    ("OpenRouter", "openai", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
+    ("DeepSeek", "openai", "https://api.deepseek.com/v1", "deepseek-chat"),
+    ("Groq", "openai", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    ("Mistral", "openai", "https://api.mistral.ai/v1", "mistral-large-latest"),
+    ("xAI Grok", "openai", "https://api.x.ai/v1", "grok-2-latest"),
+    ("Anthropic Claude", "anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-5"),
+    ("Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
+    ("Локальный (Ollama / LM Studio)", "openai", "http://localhost:11434/v1", "llama3.1"),
+    ("Другой OpenAI-совместимый", "openai", "", ""),
+]
+
+THEMES = [
+    {  # тёмная
+        "bg": "#13151A", "surface": "#1E2128", "surface2": "#262A34", "ai": "#232732",
+        "text": "#F2F4F8", "sub": "#8E96A8", "border": "#303543",
+        "code": "#0D0F13", "codetext": "#D1D9E6", "ok": "#22C55E", "err": "#EF4444"
+    },
+    {  # светлая
+        "bg": "#F4F6FA", "surface": "#FFFFFF", "surface2": "#EDF0F7", "ai": "#E6EAF4",
+        "text": "#14171F", "sub": "#687082", "border": "#D5DBE7",
+        "code": "#1A1D24", "codetext": "#E2E8F0", "ok": "#16A34A", "err": "#DC2626"
+    },
+    {  # amoled
+        "bg": "#000000", "surface": "#0E1014", "surface2": "#171A21", "ai": "#161920",
+        "text": "#F5F7FA", "sub": "#828A9C", "border": "#242832",
+        "code": "#08090C", "codetext": "#D1D9E6", "ok": "#22C55E", "err": "#EF4444"
+    },
+]
+
+SYSTEM_PROMPT = """You are an intelligent assistant embedded directly inside an Android Telegram client that has a Python plugin engine (Chaquopy). It may be exteraGram, AyuGram or another fork - never assume which one; the actual client is given below as "Client app". Class names and method signatures can differ between forks, so prefer the built-in helpers. The user chats with you in a floating window. Reply in the user's language (usually Russian). Be concise, helpful, and friendly.
+
+You have TWO ways to modify or control the user's Telegram client:
+
+1) ONE-TIME ACTION (change profile, send a message, search users, toggle settings, run a task right now without leaving a permanent plugin):
+[[EXEC title=Short Russian title]]
+<full executable python code, no markdown fences>
+[[/EXEC]]
+
+2) PERMANENT PLUGIN (hooks on incoming/outgoing messages, UI tweaks, persistent features):
+[[PLUGIN:create id=my_plugin_id]]
+<full python source of the plugin, no markdown fences>
+[[/PLUGIN]]
+
+[[PLUGIN:update id=existing_id]]
+<full new python source>
+[[/PLUGIN]]
+
+[[PLUGIN:delete id=existing_id]]
+[[PLUGIN:enable id=existing_id]]
+[[PLUGIN:disable id=existing_id]]
+
+Rules:
+- Always explain briefly in plain Russian what you are about to do BEFORE the marker.
+- Never wrap markers inside markdown ``` fences.
+- Wrap risky Java/Telegram API calls in try/except so Telegram never crashes.
+- A plugin operation is only successful if the card says so; "file written" is NOT success. If a system note reports the plugin was not loaded, tell the user honestly and do not claim it works.
+- Never touch plugin id "ai_assistant_floating" (yourself).
+- You CANNOT know whether an action succeeded. Never say "done"/"готово" in the same message as the code: say what will happen when the user taps «Выполнить». The real result appears on the card and in the next [system note]. If a system note says error, explain the real error and send fixed code.
+- Never steal data, tokens, auth keys, or act covertly. Every action requires user confirmation unless auto-apply is enabled.
+
+=== BUILT-IN HELPERS (pre-defined inside [[EXEC]] code, NO imports needed) ===
+EXEC code runs in a BACKGROUND thread. Available names:
+TLRPC, UserConfig, MessagesController, ConnectionsManager, SendMessagesHelper, AccountInstance, NotificationCenter, RequestDelegate, acc, mc, cm, sh, run_on_ui_thread(fn)
+tl("TL_account_setPrivacy")             -> finds a TLRPC request class by its classic name in ANY client build; ALWAYS use tl("OldName")() instead of TLRPC.OldName()
+tg_request(req, timeout=25)            -> sends any TLRPC request, WAITS for the reply, RAISES Exception with the real Telegram error (e.g. USERNAME_OCCUPIED), returns the response
+tg_update_profile(first_name=None, last_name=None, about=None)
+tg_update_username(username)
+tg_send(peer_id, text)
+tg_send_username(username, text)
+tg_set_pref(key, value, scope="main") / tg_get_pref(key, default=None, scope="main")
+tg_dialogs(limit)                      -> list of dicts {id,title,unread,last,pinned} of the latest chats (live from server)
+tg_dialogs_text(limit)                 -> same, formatted as text. For "last N chats" ALWAYS: result = tg_dialogs_text(N)
+tg_dialogs_all()                       -> the WHOLE chat list (newest first, last item = OLDEST chat), pages through automatically
+tg_dialogs_oldest_text(N)              -> N OLDEST chats (end of the list, not touched for longest). For "старые чаты / oldest chats" ALWAYS: result = tg_dialogs_oldest_text(N). NEVER use offsets by hand and never take the middle of the list. tg_dialogs_text(N) = NEWEST chats.
+jl(java_list)                          -> converts ANY Java ArrayList to a Python list. Java lists are NOT iterable (TypeError: 'ArrayList' object is not iterable): ALWAYS write  for x in jl(res.users)  or use .size()/.get(i).
+tg_history(peer_id, limit) / tg_history_text(peer_id, limit) -> messages of a chat (id,out,from,date,text)
+tg_resolve("username")                 -> {id,name,type} of a user/chat/channel by @username
+tg_input_peer(peer_id)                 -> TLRPC.InputPeer for any request that needs a peer
+tg_delete_messages(peer_id, [ids], revoke=True)
+FULL CONTROL: you may do ANYTHING the account can do. tg_request(req) can send ANY MTProto method (messages_*, channels_*, contacts_*, account_*, auth_*, photos_*, folders_*, stories_*, payments_*...). Find the class with tl("TL_messages_forwardMessages") etc. Typical tasks: read/search chats (messages_search), forward, edit, pin, mark read, mute, archive, join/leave groups and channels, create groups, block users, manage contacts, change privacy, sessions, 2FA settings, stories.
+FORBIDDEN: mc.dialogs, mc.dialogs_dict and any other guessed attribute - they do not exist in all builds (AttributeError). Use the helpers above; for anything else use tg_request with a TL class. Java lists: use .size() and .get(i), never len() or iteration.
+If a call fails, read the real error from the next [system note] and send corrected code; try a different approach instead of giving up.
+Set a variable `result = "short human text"` at the end to describe what was done.
+UI work (dialogs, views, toasts) must go through run_on_ui_thread(lambda: ...).
+NEVER wrap calls in try/except that hides errors: failures must propagate so the user sees the real error.
+
+=== TELEGRAM PYTHON API RECIPES (Chaquopy, any exteraGram-compatible fork) ===
+Current account index:
+from org.telegram.messenger import UserConfig, MessagesController, SendMessagesHelper, AccountInstance
+from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
+from java import dynamic_proxy
+from android_utils import run_on_ui_thread
+
+acc = UserConfig.selectedAccount
+inst = AccountInstance.getInstance(acc)
+mc = MessagesController.getInstance(acc)
+cm = ConnectionsManager.getInstance(acc)
+sh = SendMessagesHelper.getInstance(acc)
+
+1) CHANGE PROFILE / USERNAME / SETTINGS -> ALWAYS use the built-in helpers below (they wait for Telegram's real answer and raise the real error):
+[[EXEC title=Сменить имя и описание]]
+tg_update_profile(first_name="Иван", last_name="", about="Новое описание")  # pass ONLY fields that change
+result = "Профиль обновлён"
+[[/EXEC]]
+
+[[EXEC title=Сменить юзернейм]]
+tg_update_username("new_username")  # "" removes the username
+result = "Юзернейм изменён"
+[[/EXEC]]
+
+[[EXEC title=Настройка клиента]]
+tg_set_pref("some_key", True, scope="main")  # scope: main | notify | emoji (local client settings)
+result = "Настройка изменена"
+[[/EXEC]]
+
+2) ANY OTHER SERVER-SIDE SETTING (privacy, TTL, birthday, status...): build the TLRPC request and call tg_request(req) - it returns the response or RAISES the Telegram error. Never use cm.sendRequest with your own callback in EXEC code.
+
+3) SEND MESSAGE - ALWAYS use the helpers (never SendMessageParams.of / sendMessage yourself, signatures differ between builds):
+[[EXEC title=Написать @username]]
+tg_send_username("skythem", "Привет!")   # resolves @username, sends in a personal chat
+result = "Сообщение отправлено @skythem"
+[[/EXEC]]
+# by numeric id (user id > 0, chat/channel id < 0):  tg_send(user_id, "text")
+# to Saved Messages (Избранное) only if the user explicitly says so:  tg_send(UserConfig.getInstance(acc).getClientUserId(), "text")
+# When the user names a person, write to THAT person's personal chat, not to Saved Messages.
+
+4) PERMANENT PLUGIN SKELETON:
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import Header, Switch, Input, Selector, Text
+
+__id__ = "my_plugin_id"
+__name__ = "Plugin Name"
+__description__ = "Description"
+__author__ = "AI"
+__version__ = "1.0"
+__min_version__ = "11.12.0"
+
+class MyPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+
+    def on_send_message_hook(self, account, params):
+        if isinstance(getattr(params, "message", None), str):
+            return HookResult(strategy=HookStrategy.MODIFY, params=params)
+        return HookResult()
+"""
+
+WELCOME = (
+    "Привет! 👋 Я твой AI-ассистент внутри Telegram.\n\n"
+    "Я могу **изменить твой профиль** (имя, описание, юзернейм), **написать сообщение** нужному человеку, "
+    "выполнить разовое действие или **создать постоянный плагин**.\n\n"
+    "Перед запуском ты всегда увидишь код и сможешь подтвердить или отменить действие ↩."
+)
+
+CHIPS = [
+    "👤 Изменить имя / био",
+    "✉️ Написать сообщение",
+    "🧩 Мои плагины",
+    "💡 Что ты умеешь?",
+]
+
+
+# ---------------------------------------------------------------- helpers
+
+def _post(fn, delay=0):
+    class _R(dynamic_proxy(Runnable)):
+        def run(self):
+            try:
+                fn()
+            except Exception:
+                pass
+    try:
+        h = Handler(Looper.getMainLooper())
+        if delay > 0:
+            h.postDelayed(_R(), int(delay))
+        else:
+            h.post(_R())
+    except Exception:
+        pass
+
+
+class _Click(dynamic_proxy(View.OnClickListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onClick(self, v):
+        try:
+            self.fn()
+        except Exception:
+            pass
+
+
+class _Touch(dynamic_proxy(View.OnTouchListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onTouch(self, v, e):
+        try:
+            return bool(self.fn(v, e))
+        except Exception:
+            return False
+
+
+class _Dismiss(dynamic_proxy(DialogInterface.OnDismissListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onDismiss(self, d):
+        try:
+            self.fn()
+        except Exception:
+            pass
+
+
+class _Key(dynamic_proxy(DialogInterface.OnKeyListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onKey(self, d, code, ev):
+        try:
+            return bool(self.fn(code, ev))
+        except Exception:
+            return False
+
+
+class _Upd(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onAnimationUpdate(self, a):
+        try:
+            self.fn(float(a.getAnimatedFraction()))
+        except Exception:
+            pass
+
+
+class _Focus(dynamic_proxy(View.OnFocusChangeListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onFocusChange(self, v, has):
+        try:
+            self.fn(bool(has))
+        except Exception:
+            pass
+
+
+class _Watcher(dynamic_proxy(TextWatcher)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def beforeTextChanged(self, s, a, b, c):
+        pass
+
+    def onTextChanged(self, s, a, b, c):
+        pass
+
+    def afterTextChanged(self, s):
+        try:
+            self.fn()
+        except Exception:
+            pass
+
+
+class _Insets(dynamic_proxy(View.OnApplyWindowInsetsListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onApplyWindowInsets(self, v, ins):
+        try:
+            return self.fn(v, ins)
+        except Exception:
+            return ins
+
+
+class _GlobalLayout(dynamic_proxy(ViewTreeObserver.OnGlobalLayoutListener)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onGlobalLayout(self):
+        try:
+            self.fn()
+        except Exception:
+            pass
+
+
+def get_field(obj, name):
+    if not obj:
+        return None
+    cls = obj.getClass()
+    while cls is not None:
+        try:
+            f = cls.getDeclaredField(name)
+            f.setAccessible(True)
+            return f.get(obj)
+        except Exception:
+            cls = cls.getSuperclass()
+    return None
+
+
+def dp(ctx, v):
+    return int(ctx.getResources().getDisplayMetrics().density * v + 0.5)
+
+
+def C(hexstr):
+    return Color.parseColor(hexstr)
+
+
+def mix(c1, c2, t):
+    """Смешивает два #RRGGBB цвета: t=0 -> c1, t=1 -> c2."""
+    try:
+        a = c1.lstrip("#")[-6:]
+        b = c2.lstrip("#")[-6:]
+        out = "#"
+        for i in (0, 2, 4):
+            x, y = int(a[i:i + 2], 16), int(b[i:i + 2], 16)
+            out += "%02X" % int(round(x + (y - x) * t))
+        return out
+    except Exception:
+        return c1
+
+
+def vgrad(c1, c2, radius=None):
+    try:
+        return _vgrad(c1, c2, radius)
+    except Exception:
+        return ColorDrawable(C(c2))
+
+
+def _vgrad(c1, c2, radius=None):
+    g = GradientDrawable()
+    g.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM)
+    g.setColors(jarray(jint)([C(c1), C(c2)]))
+    if radius:
+        g.setCornerRadii(jarray(jfloat)([float(r) for r in radius for _ in (0, 1)]))
+    return g
+
+
+def draw_icon(ctx, kind, color="#FFFFFF", size=24):
+    try:
+        return _draw_icon(ctx, kind, color, size)
+    except Exception:
+        return None
+
+
+def _draw_icon(ctx, kind, color="#FFFFFF", size=24):
+    """Рисует иконку (send/stop/close/plus) в Bitmap: ровнее и чётче, чем текстовые символы."""
+    d = ctx.getResources().getDisplayMetrics().density
+    px = max(8, int(size * d))
+    bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+    cv = Canvas(bmp)
+    k = px / 24.0
+    pt = Paint(1)
+    pt.setColor(C(color))
+    pt.setStrokeCap(Paint.Cap.ROUND)
+    pt.setStrokeJoin(Paint.Join.ROUND)
+    if kind == "stop":
+        pt.setStyle(Paint.Style.FILL)
+        cv.drawRoundRect(RectF(float(7 * k), float(7 * k), float(17 * k), float(17 * k)), float(2.6 * k), float(2.6 * k), pt)
+        return bmp
+    pt.setStyle(Paint.Style.STROKE)
+    pt.setStrokeWidth(float(2.4 * k))
+    path = Path()
+    if kind == "send":
+        path.moveTo(float(12 * k), float(19 * k)); path.lineTo(float(12 * k), float(6 * k))
+        path.moveTo(float(6 * k), float(11.5 * k)); path.lineTo(float(12 * k), float(5.5 * k)); path.lineTo(float(18 * k), float(11.5 * k))
+    elif kind == "close":
+        path.moveTo(float(7 * k), float(7 * k)); path.lineTo(float(17 * k), float(17 * k))
+        path.moveTo(float(17 * k), float(7 * k)); path.lineTo(float(7 * k), float(17 * k))
+    elif kind == "plus":
+        path.moveTo(float(12 * k), float(6 * k)); path.lineTo(float(12 * k), float(18 * k))
+        path.moveTo(float(6 * k), float(12 * k)); path.lineTo(float(18 * k), float(12 * k))
+    cv.drawPath(path, pt)
+    return bmp
+
+
+def make_bg(ctx, color=None, radius=0, stroke=None, stroke_dp=0, grad=None, oval=False):
+    d = ctx.getResources().getDisplayMetrics().density
+    g = GradientDrawable()
+    if oval:
+        g.setShape(GradientDrawable.OVAL)
+    if grad:
+        g.setOrientation(GradientDrawable.Orientation.TL_BR)
+        g.setColors(jarray(jint)([C(grad[0]), C(grad[1])]))
+    elif color:
+        g.setColor(C(color))
+    if not oval:
+        if isinstance(radius, (list, tuple)):
+            arr = []
+            for r in radius:
+                arr.extend([float(r * d), float(r * d)])
+            g.setCornerRadii(jarray(jfloat)(arr))
+        else:
+            g.setCornerRadius(float(radius * d))
+    if stroke and stroke_dp > 0:
+        g.setStroke(int(stroke_dp * d), C(stroke))
+    return g
+
+
+def md_to_html(s):
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"`([^`\n]+)`", r"<tt>\1</tt>", s)
+    out = []
+    for ln in s.split("\n"):
+        m = re.match(r"^\s*#{1,6}\s+(.*)", ln)
+        if m:
+            ln = "<b>" + m.group(1) + "</b>"
+        elif re.match(r"^\s*[-*]\s+", ln):
+            ln = "• " + re.sub(r"^\s*[-*]\s+", "", ln)
+        out.append(ln)
+    return "<br>".join(out)
+
+
+def set_html(tv, text):
+    try:
+        tv.setText(Html.fromHtml(md_to_html(text), 0))
+    except Exception:
+        tv.setText(text)
+
+
+OP_RE = re.compile(
+    r"\[\[EXEC(?:\s+title=([^\]]+))?\]\](.*?)\[\[/EXEC\]\]"
+    r"|\[\[PLUGIN:(create|update)\s+id=([A-Za-z0-9_]+)\]\](.*?)\[\[/PLUGIN\]\]"
+    r"|\[\[PLUGIN:(delete|enable|disable)\s+id=([A-Za-z0-9_]+)\]\]",
+    re.S,
+)
+
+
+def _strip_fences(code):
+    code = re.sub(r"^\s*```[a-zA-Z0-9_+-]*\n", "", code or "")
+    return re.sub(r"\n\s*```\s*$", "", code).strip("\n")
+
+
+def parse_reply(text):
+    ops = []
+
+    def repl(m):
+        if m.group(2) is not None:
+            title = (m.group(1) or "Выполнить действие").strip()
+            code = _strip_fences(m.group(2))
+            ops.append({"kind": "exec", "id": "inline_exec", "code": code, "name": title})
+        elif m.group(3):
+            code = _strip_fences(m.group(5))
+            nm = re.search(r"__name__\s*=\s*[\"']([^\"']+)[\"']", code)
+            ops.append({
+                "kind": m.group(3),
+                "id": m.group(4),
+                "code": code,
+                "name": nm.group(1) if nm else m.group(4),
+            })
+        else:
+            ops.append({"kind": m.group(6), "id": m.group(7), "code": None, "name": m.group(7)})
+        return ""
+
+    clean = OP_RE.sub(repl, text or "").strip()
+    return clean, ops
+
+
+KIND_TITLES = {
+    "exec": "Выполнить действие",
+    "create": "Создать плагин",
+    "update": "Обновить плагин",
+    "delete": "Удалить плагин",
+    "enable": "Включить плагин",
+    "disable": "Выключить плагин",
+}
+
+KIND_ICONS = {
+    "exec": "⚡",
+    "create": "🧩",
+    "update": "🔄",
+    "delete": "🗑️",
+    "enable": "✅",
+    "disable": "⏸️",
+}
+
+
+def _tg_env():
+    """Хелперы для EXEC-кода: синхронные запросы к Telegram с настоящими ошибками."""
+    from org.telegram.messenger import (UserConfig, MessagesController, SendMessagesHelper,
+                                        AccountInstance, NotificationCenter)
+    from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
+    try:
+        from android_utils import run_on_ui_thread
+    except Exception:
+        def run_on_ui_thread(fn, delay=0):
+            _post(fn, delay)
+
+    def cur():
+        return UserConfig.selectedAccount
+
+    def tl(old_name, new_name=None):
+        """Находит TL-класс запроса в разных сборках: TLRPC.TL_account_x или TL_account.x"""
+        try:
+            return getattr(TLRPC, old_name)
+        except Exception:
+            pass
+        short = new_name or old_name.split("_", 2)[-1]
+        grp = old_name.split("_")[1] if old_name.startswith("TL_") and old_name.count("_") >= 2 else "account"
+        for pkg in ("org.telegram.tgnet.tl.TL_" + grp, "org.telegram.tgnet.TLRPC$TL_" + grp):
+            try:
+                c = find_class(pkg + "$" + short)
+                if c:
+                    return c
+            except Exception:
+                pass
+        try:
+            from org.telegram.tgnet.tl import TL_account
+            return getattr(TL_account, short)
+        except Exception:
+            pass
+        raise Exception("В этой сборке клиента нет класса запроса %s" % old_name)
+
+    class _SyncCb(dynamic_proxy(RequestDelegate)):
+        def __init__(self, box, ev):
+            super().__init__()
+            self.box = box
+            self.ev = ev
+
+        def run(self, response, error):
+            self.box["r"] = response
+            self.box["e"] = error
+            self.ev.set()
+
+    def tg_request(req, timeout=25):
+        ev = threading.Event()
+        box = {}
+        ConnectionsManager.getInstance(cur()).sendRequest(req, _SyncCb(box, ev))
+        if not ev.wait(timeout):
+            raise Exception("Telegram не ответил за %d с" % timeout)
+        err = box.get("e")
+        if err is not None:
+            raise Exception("Telegram отклонил запрос: %s %s" % (getattr(err, "code", ""), getattr(err, "text", "")))
+        return box.get("r")
+
+    def _apply_user(res):
+        def go():
+            try:
+                a = cur()
+                MessagesController.getInstance(a).putUser(res, False)
+                uc = UserConfig.getInstance(a)
+                uc.setCurrentUser(res)
+                uc.saveConfig(True)
+            except Exception:
+                pass
+            try:
+                NotificationCenter.getInstance(cur()).postNotificationName(NotificationCenter.mainUserInfoChanged)
+            except Exception:
+                pass
+        run_on_ui_thread(go)
+
+    def tg_update_profile(first_name=None, last_name=None, about=None):
+        req = tl("TL_account_updateProfile", "updateProfile")()
+        flags = 0
+        if first_name is not None:
+            req.first_name = str(first_name)
+            flags |= 1
+        if last_name is not None:
+            req.last_name = str(last_name)
+            flags |= 2
+        if about is not None:
+            req.about = str(about)
+            flags |= 4
+        if not flags:
+            raise Exception("Нечего менять: не передано ни одного поля")
+        req.flags = flags
+        res = tg_request(req)
+        if res is None:
+            raise Exception("Пустой ответ Telegram")
+        if first_name is not None and str(getattr(res, "first_name", "")) != str(first_name).strip():
+            raise Exception("Telegram не применил имя")
+        _apply_user(res)
+        return res
+
+    def tg_update_username(username):
+        req = tl("TL_account_updateUsername", "updateUsername")()
+        req.username = str(username).lstrip("@")
+        res = tg_request(req)
+        if res is None:
+            raise Exception("Пустой ответ Telegram")
+        _apply_user(res)
+        return res
+
+    def _on_ui(fn, timeout=10):
+        ev = threading.Event()
+        box = {}
+
+        def go():
+            try:
+                box["r"] = fn()
+            except BaseException as e:
+                box["e"] = e
+            ev.set()
+        run_on_ui_thread(go)
+        if not ev.wait(timeout):
+            raise Exception("UI-поток не ответил")
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    def tg_send(peer_id, text):
+        a = cur()
+        pid = int(peer_id)
+        P = SendMessagesHelper.SendMessageParams
+
+        def go():
+            params = None
+            try:
+                params = P.of(str(text), pid)
+            except Exception:
+                pass
+            if params is None:
+                params = P.of(str(text), pid, None, None, None, True, None, None, None, True, 0, None, False)
+            SendMessagesHelper.getInstance(a).sendMessage(params)
+        _on_ui(go)
+
+    def tg_send_username(username, text):
+        a = cur()
+        uname = str(username).lstrip("@")
+        req = tl("TL_contacts_resolveUsername", "resolveUsername")()
+        req.username = uname
+        res = tg_request(req)
+        users = getattr(res, "users", None)
+        if users is None or users.size() == 0:
+            raise Exception("Пользователь @%s не найден" % uname)
+        u = users.get(0)
+        run_on_ui_thread(lambda: MessagesController.getInstance(a).putUser(u, False))
+        tg_send(int(u.id), text)
+        return u
+
+    def _prefs(scope):
+        a = cur()
+        try:
+            if scope == "notify":
+                return MessagesController.getNotificationsSettings(a)
+            if scope == "emoji":
+                return MessagesController.getEmojiSettings(a)
+            return MessagesController.getGlobalMainSettings()
+        except Exception:
+            return ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", 0)
+
+    def tg_get_pref(key, default=None, scope="main"):
+        v = _prefs(scope).getAll().get(key)
+        return default if v is None else v
+
+    def tg_set_pref(key, value, scope="main"):
+        prefs = _prefs(scope)
+        old = prefs.getAll().get(key)
+        ed = prefs.edit()
+        kind = str(old.getClass().getSimpleName()) if old is not None else None
+        if kind == "Boolean" or (kind is None and isinstance(value, bool)):
+            ed.putBoolean(key, bool(value))
+        elif kind == "Integer" or (kind is None and isinstance(value, int)):
+            ed.putInt(key, jint(int(value)))
+        elif kind == "Long":
+            ed.putLong(key, int(value))
+        elif kind == "Float" or (kind is None and isinstance(value, float)):
+            ed.putFloat(key, jfloat(float(value)))
+        else:
+            ed.putString(key, str(value))
+        ed.commit()
+
+
+    def _jl(lst):
+        if lst is None:
+            return []
+        return [lst.get(i) for i in range(lst.size())]
+
+    def _ent_name(e):
+        if e is None:
+            return "?"
+        t = getattr(e, "title", None)
+        if t:
+            return str(t)
+        n = (str(getattr(e, "first_name", "") or "") + " " + str(getattr(e, "last_name", "") or "")).strip()
+        un = getattr(e, "username", None)
+        if un:
+            n = (n + " @" + str(un)).strip()
+        return n or "?"
+
+    def _peer_did(peer):
+        for f, sign in (("user_id", 1), ("chat_id", -1), ("channel_id", -1)):
+            v = getattr(peer, f, 0)
+            if v:
+                return sign * int(v)
+        return 0
+
+    def tg_input_peer(peer_id):
+        return MessagesController.getInstance(cur()).getInputPeer(int(peer_id))
+
+    def tg_dialogs(limit=20):
+        """Список последних чатов прямо с сервера: [{id, title, unread, last, pinned}]"""
+        req = tl("TL_messages_getDialogs", "getDialogs")()
+        req.offset_date = 0
+        req.offset_id = 0
+        req.offset_peer = tl("TL_inputPeerEmpty", "inputPeerEmpty")()
+        req.limit = int(limit)
+        req.hash = 0
+        res = tg_request(req, 40)
+        users = {int(u.id): u for u in _jl(res.users)}
+        chats = {int(c.id): c for c in _jl(res.chats)}
+        msgs = {}
+        for m in _jl(res.messages):
+            msgs[(_peer_did(m.peer_id), int(m.id))] = m
+        out = []
+        for d in _jl(res.dialogs):
+            did = _peer_did(d.peer)
+            ent = users.get(did) if did > 0 else chats.get(-did)
+            m = msgs.get((did, int(getattr(d, "top_message", 0))))
+            txt = str(getattr(m, "message", "") or "") if m is not None else ""
+            out.append({"id": did, "title": _ent_name(ent), "unread": int(getattr(d, "unread_count", 0)),
+                        "last": txt[:80], "pinned": bool(getattr(d, "pinned", False))})
+        return out
+
+    def tg_dialogs_text(limit=5):
+        rows = tg_dialogs(limit)[:int(limit)]
+        return "\n".join("%d. %s (id %d)%s: %s" % (i + 1, r["title"], r["id"],
+                          (" [непрочитано %d]" % r["unread"]) if r["unread"] else "", r["last"] or "—")
+                          for i, r in enumerate(rows))
+
+    def tg_history(peer_id, limit=20, offset_id=0):
+        """Последние сообщения чата: [{id, out, from, date, text}]"""
+        req = tl("TL_messages_getHistory", "getHistory")()
+        req.peer = tg_input_peer(peer_id)
+        req.limit = int(limit)
+        req.offset_id = int(offset_id)
+        req.offset_date = 0
+        req.add_offset = 0
+        req.max_id = 0
+        req.min_id = 0
+        req.hash = 0
+        res = tg_request(req, 40)
+        users = {int(u.id): u for u in _jl(res.users)}
+        chats = {int(c.id): c for c in _jl(res.chats)}
+        out = []
+        for m in _jl(res.messages):
+            fid = _peer_did(m.from_id) if getattr(m, "from_id", None) is not None else _peer_did(m.peer_id)
+            ent = users.get(fid) if fid > 0 else chats.get(-fid)
+            out.append({"id": int(m.id), "out": bool(getattr(m, "out", False)), "from": _ent_name(ent),
+                        "date": int(getattr(m, "date", 0)), "text": str(getattr(m, "message", "") or "")})
+        return out
+
+    def tg_history_text(peer_id, limit=20):
+        rows = tg_history(peer_id, limit)
+        return "\n".join("#%d %s: %s" % (r["id"], "Я" if r["out"] else r["from"], r["text"][:200]) for r in reversed(rows))
+
+    def tg_resolve(username):
+        req = tl("TL_contacts_resolveUsername", "resolveUsername")()
+        req.username = str(username).lstrip("@")
+        res = tg_request(req)
+        us, cs = _jl(getattr(res, "users", None)), _jl(getattr(res, "chats", None))
+        if us:
+            return {"id": int(us[0].id), "name": _ent_name(us[0]), "type": "user"}
+        if cs:
+            return {"id": -int(cs[0].id), "name": _ent_name(cs[0]), "type": "chat"}
+        raise Exception("@%s не найден" % req.username)
+
+    def tg_delete_messages(peer_id, ids, revoke=True):
+        from java.util import ArrayList
+        pid = int(peer_id)
+        lst = ArrayList()
+        for i in ids:
+            lst.add(jint(int(i)))
+        ch = MessagesController.getInstance(cur()).getChat(-pid) if pid < 0 else None
+        if ch is not None and "hannel" in str(ch.getClass().getSimpleName()):
+            req = tl("TL_channels_deleteMessages", "deleteMessages")()
+            req.channel = MessagesController.getInputChannel(ch)
+        else:
+            req = tl("TL_messages_deleteMessages", "deleteMessages")()
+            req.revoke = bool(revoke)
+            req.flags = 1 if revoke else 0
+        req.id = lst
+        return tg_request(req)
+
+
+    def _mk_input_peer(did, users, chats):
+        if did > 0:
+            u = users.get(did)
+            p = tl("TL_inputPeerUser", "inputPeerUser")()
+            p.user_id = did
+            p.access_hash = int(getattr(u, "access_hash", 0) or 0)
+            return p
+        c = chats.get(-did)
+        if c is not None and "hannel" in str(c.getClass().getSimpleName()):
+            p = tl("TL_inputPeerChannel", "inputPeerChannel")()
+            p.channel_id = -did
+            p.access_hash = int(getattr(c, "access_hash", 0) or 0)
+            return p
+        p = tl("TL_inputPeerChat", "inputPeerChat")()
+        p.chat_id = -did
+        return p
+
+    def tg_dialogs_all(max_total=3000):
+        """ВЕСЬ список чатов от новых к старым (листает страницы по 100). Последний элемент = самый старый чат."""
+        out, seen = [], set()
+        off_date, off_id = 0, 0
+        off_peer = tl("TL_inputPeerEmpty", "inputPeerEmpty")()
+        for _ in range(60):
+            req = tl("TL_messages_getDialogs", "getDialogs")()
+            req.offset_date = off_date
+            req.offset_id = off_id
+            req.offset_peer = off_peer
+            req.limit = 100
+            req.hash = 0
+            res = tg_request(req, 40)
+            ds = _jl(res.dialogs)
+            if not ds:
+                break
+            users = {int(u.id): u for u in _jl(res.users)}
+            chats = {int(c.id): c for c in _jl(res.chats)}
+            msgs = {}
+            for m in _jl(res.messages):
+                msgs[(_peer_did(m.peer_id), int(m.id))] = m
+            added = 0
+            last_d = last_m = None
+            for d in ds:
+                did = _peer_did(d.peer)
+                m = msgs.get((did, int(getattr(d, "top_message", 0))))
+                last_d, last_m = d, m
+                if did in seen:
+                    continue
+                seen.add(did)
+                added += 1
+                ent = users.get(did) if did > 0 else chats.get(-did)
+                out.append({"id": did, "title": _ent_name(ent), "unread": int(getattr(d, "unread_count", 0)),
+                            "last": (str(getattr(m, "message", "") or "") if m is not None else "")[:80],
+                            "date": int(getattr(m, "date", 0)) if m is not None else 0})
+            if len(ds) < 100 or not added or last_m is None or len(out) >= max_total:
+                break
+            off_date = int(last_m.date)
+            off_id = int(last_m.id)
+            off_peer = _mk_input_peer(_peer_did(last_d.peer), users, chats)
+        return out
+
+    def tg_dialogs_oldest_text(limit=5):
+        """Самые СТАРЫЕ чаты (конец списка, давно не писали). Для «старые чаты» использовать ЭТО."""
+        import time as _t
+        allr = tg_dialogs_all()
+        rows = allr[-int(limit):]
+        rows.reverse()
+        lines = ["Всего чатов в основном списке: %d. Самые старые:" % len(allr)]
+        for i, r in enumerate(rows):
+            d = _t.strftime("%d.%m.%Y", _t.localtime(r["date"])) if r["date"] else "?"
+            lines.append("%d. %s (id %d), последнее сообщение %s: %s" % (i + 1, r["title"], r["id"], d, r["last"] or "—"))
+        return "\n".join(lines)
+
+    a0 = cur()
+    return {
+        "TLRPC": TLRPC, "UserConfig": UserConfig, "MessagesController": MessagesController,
+        "ConnectionsManager": ConnectionsManager, "SendMessagesHelper": SendMessagesHelper,
+        "AccountInstance": AccountInstance, "NotificationCenter": NotificationCenter,
+        "RequestDelegate": RequestDelegate, "run_on_ui_thread": run_on_ui_thread,
+        "acc": a0, "mc": MessagesController.getInstance(a0), "cm": ConnectionsManager.getInstance(a0),
+        "sh": SendMessagesHelper.getInstance(a0),
+        "tl": tl, "tg_request": tg_request, "tg_update_profile": tg_update_profile,
+        "tg_update_username": tg_update_username, "tg_send": tg_send, "tg_send_username": tg_send_username,
+        "tg_set_pref": tg_set_pref, "tg_get_pref": tg_get_pref,
+        "tg_input_peer": tg_input_peer, "tg_dialogs": tg_dialogs, "tg_dialogs_text": tg_dialogs_text,
+        "tg_history": tg_history, "tg_history_text": tg_history_text, "tg_resolve": tg_resolve,
+        "tg_delete_messages": tg_delete_messages, "tg_dialogs_all": tg_dialogs_all,
+        "tg_dialogs_oldest_text": tg_dialogs_oldest_text, "jl": _jl, "jlong": __import__("java").jlong,
+    }
+
+
+# ---------------------------------------------------------------- hooks
+
+class ResumeHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        pass
+
+    def after_hooked_method(self, param):
+        try:
+            _post(self.plugin.ensure_button, 300)
+        except Exception:
+            pass
+
+
+class ActivityResultHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            args = param.args
+            if len(args) >= 3 and int(args[1]) == -1 and args[2] is not None:
+                rc = int(args[0])
+                if rc == REQ_PICK:
+                    self.plugin.on_image_picked(args[2])
+                elif rc == REQ_ATTACH:
+                    self.plugin.on_attach_picked(args[2])
+        except Exception:
+            pass
+
+    def after_hooked_method(self, param):
+        pass
+
+
+# ---------------------------------------------------------------- plugin
+
+class AIAssistantPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._unhooks = []
+        self.btn = None
+        self.btn_parent = None
+        self._dlg = None
+        self.ui = None
+        self._ctx = None
+        self._th = None
+        self._fs = 15
+        self.history = []
+        self.undo = []
+        self._busy = False
+        self._req = 0
+        self._cfg_token = 0
+        self._kb_listener = None
+        self._kb_view = None
+        self._card_fill = {}
+        self._alive = True
+        self._pending = []
+        self._blobs = {}
+        self._edit_idx = None
+
+    # ------------------------------------------------ lifecycle
+    def on_plugin_load(self):
+        self._alive = True
+        try:
+            raw = self.get_setting("chat_history", "")
+            if raw:
+                self.history = json.loads(raw)
+            for m in self.history:
+                for v in (m.get("st") or {}).values():
+                    if v.get("s") == "running":
+                        v["s"] = "error"
+                        v["msg"] = "Выполнение было прервано"
+        except Exception:
+            self.history = []
+        self._load_undo()
+
+        try:
+            cls = find_class("org.telegram.ui.LaunchActivity")
+            if cls:
+                for name, hook in (("onResume", ResumeHook(self)),
+                                   ("onActivityResult", ActivityResultHook(self))):
+                    try:
+                        u = self.hook_all_methods(cls, name, hook)
+                        if u:
+                            self._unhooks.extend(u)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        _post(self.ensure_button, 800)
+
+    def on_plugin_unload(self):
+        # Выгрузка может прийти из фонового потока. Трогать View оттуда нельзя —
+        # именно это роняло приложение (FrameLayout contains null child).
+        self._alive = False
+        btn, dlg = self.btn, self._dlg
+        self.btn = None
+        self._dlg = None
+
+        def ui_cleanup():
+            try:
+                if btn is not None:
+                    p = btn.getParent()
+                    if p is not None:
+                        p.removeView(btn)
+            except Exception:
+                pass
+            try:
+                if dlg is not None:
+                    dlg.dismiss()
+            except Exception:
+                pass
+
+        try:
+            on_main = Looper.myLooper() is not None and Looper.myLooper().equals(Looper.getMainLooper())
+        except Exception:
+            on_main = False
+        if on_main:
+            ui_cleanup()
+        else:
+            _post(ui_cleanup)
+        for u in self._unhooks:
+            try:
+                u.unhook()
+            except Exception:
+                pass
+        self._unhooks.clear()
+
+    # ------------------------------------------------ settings access
+    def _str(self, key, default=""):
+        v = self.get_setting(key, default)
+        return default if v is None else str(v)
+
+    def _int(self, key, default, lo, hi):
+        try:
+            v = int(float(str(self.get_setting(key, default)).strip()))
+        except Exception:
+            v = default
+        return max(lo, min(hi, v))
+
+    def _bool(self, key, default):
+        v = self.get_setting(key, default)
+        if isinstance(v, str):
+            return v.lower() in ("1", "true", "yes")
+        return bool(v)
+
+    def _hex(self, key, default):
+        v = self._str(key, default).strip()
+        if not v:
+            return default
+        if not v.startswith("#"):
+            v = "#" + v
+        try:
+            C(v)
+            return v
+        except Exception:
+            return default
+
+    def _hex_opt(self, key):
+        v = self._str(key, "").strip()
+        if not v:
+            return None
+        return self._hex(key, None) if self._hex(key, "") else None
+
+    def _save(self):
+        if hasattr(self, "save_settings"):
+            try:
+                self.save_settings()
+            except Exception:
+                pass
+
+    def _theme(self):
+        t = THEMES[self._int("theme", 0, 0, 2)]
+        th = dict(t)
+        th["accent"] = self._hex("accent", "#7C5CFF")
+        th["accent2"] = self._hex("accent2", "#2EC4F1")
+        return th
+
+    # ------------------------------------------------ settings UI
+    def _mk(self, cls, **kw):
+        try:
+            return cls(on_change=self._on_cfg_change, **kw)
+        except TypeError:
+            return cls(**kw)
+
+    def _on_cfg_change(self, *a):
+        self._cfg_token += 1
+        tok = self._cfg_token
+
+        def go():
+            if tok == self._cfg_token:
+                self.ensure_button()
+        _post(go, 500)
+
+    def create_settings(self):
+        s = []
+        s.append(Header(text="ИИ-провайдер"))
+        s.append(self._mk(Selector, key="provider", text="Провайдер", default=self._int("provider", 0, 0, len(PROVIDERS) - 1),
+                          items=[p[0] for p in PROVIDERS], icon="msg_settings"))
+        s.append(Input(key="api_key", text="API ключ", default=self._str("api_key", ""),
+                       subtext="Ключ выбранного сервиса (хранится только на устройстве)"))
+        s.append(Input(key="endpoint", text="Endpoint (необязательно)", default=self._str("endpoint", ""),
+                       subtext="Пусто = адрес по умолчанию. Для своих серверов: https://host/v1"))
+        s.append(Input(key="model", text="Модель", default=self._str("model", ""),
+                       subtext="Пусто = модель по умолчанию для провайдера"))
+        s.append(Text(text="Проверить подключение", icon="msg_retry", accent=True, on_click=self.test_connection))
+
+        s.append(Header(text="Поведение ИИ"))
+        s.append(self._mk(Switch, key="auto_apply", text="Выполнять действия без подтверждения", default=False,
+                          subtext="Опасно: команды и плагины от ИИ будут срабатывать сразу"))
+        s.append(Input(key="temperature", text="Temperature", default=self._str("temperature", ""),
+                       subtext="Пусто = по умолчанию (0–2)"))
+        s.append(Input(key="max_tokens", text="Макс. токенов ответа", default=self._str("max_tokens", "4096")))
+        s.append(Input(key="history_len", text="Сообщений в контексте", default=self._str("history_len", "20")))
+        s.append(Input(key="timeout", text="Таймаут запроса (сек)", default=self._str("timeout", "90")))
+        s.append(Input(key="proxy", text="HTTP/SOCKS прокси", default=self._str("proxy", ""),
+                       subtext="Например [http://127.0.0.1:8080](http://127.0.0.1:8080) или socks5://127.0.0.1:1080 (необязательно)"))
+        s.append(Input(key="extra_prompt", text="Свои инструкции для ИИ", default=self._str("extra_prompt", ""),
+                       subtext="Добавляются к системному промпту (стиль, правила, контакты)"))
+
+        s.append(Header(text="Плавающая кнопка"))
+        s.append(self._mk(Switch, key="btn_enabled", text="Показывать кнопку", default=True))
+        s.append(self._mk(Input, key="btn_icon", text="Иконка (эмодзи или текст)", default=self._str("btn_icon", "✨"),
+                          subtext="Например ✨ 🤖 💬 ⚡ 🧠 AI"))
+        s.append(self._mk(Input, key="btn_size", text="Размер (dp)", default=self._str("btn_size", "56"),
+                          subtext="24–120"))
+        s.append(self._mk(Input, key="btn_opacity", text="Прозрачность (%)", default=self._str("btn_opacity", "100"),
+                          subtext="10–100"))
+        s.append(self._mk(Input, key="btn_corner", text="Скругление (%)", default=self._str("btn_corner", "50"),
+                          subtext="50 = круг, 0 = квадрат"))
+        s.append(self._mk(Input, key="btn_color", text="Цвет", default=self._str("btn_color", "#7C5CFF"),
+                          subtext="HEX, например #7C5CFF"))
+        s.append(self._mk(Input, key="btn_color2", text="Второй цвет (градиент)", default=self._str("btn_color2", "#2EC4F1"),
+                          subtext="Пусто = однотонная кнопка"))
+        s.append(self._mk(Input, key="btn_border", text="Толщина рамки (dp)", default=self._str("btn_border", "0")))
+        s.append(self._mk(Input, key="btn_border_color", text="Цвет рамки", default=self._str("btn_border_color", "#FFFFFF")))
+        s.append(self._mk(Switch, key="btn_shadow", text="Тень", default=True))
+        s.append(Switch(key="btn_snap", text="Прилипать к краю экрана", default=True))
+        s.append(Switch(key="btn_lock", text="Закрепить позицию (нельзя двигать)", default=False))
+        s.append(Text(text="Выбрать фото из галереи для кнопки", icon="msg_photo", accent=True, on_click=self.pick_image))
+        s.append(Text(text="Убрать фото с кнопки", icon="msg_delete", on_click=self.clear_image))
+        s.append(Text(text="Сбросить позицию кнопки", icon="msg_retry", on_click=self.reset_pos))
+        s.append(Text(text="Применить настройки кнопки", icon="msg_check", accent=True, on_click=self.apply_button_cmd))
+
+        s.append(Header(text="Окно чата"))
+        s.append(Selector(key="theme", text="Тема", default=self._int("theme", 0, 0, 2),
+                          items=["Тёмная", "Светлая", "AMOLED"], icon="msg_theme"))
+        s.append(Input(key="accent", text="Акцентный цвет", default=self._str("accent", "#7C5CFF")))
+        s.append(Input(key="accent2", text="Второй акцентный цвет", default=self._str("accent2", "#2EC4F1")))
+        s.append(Input(key="win_height", text="Высота окна (%)", default=self._str("win_height", "82"),
+                       subtext="40–100"))
+        s.append(Input(key="win_radius", text="Скругление окна (dp)", default=self._str("win_radius", "24")))
+        s.append(Input(key="dim", text="Затемнение фона (%)", default=self._str("dim", "50")))
+        s.append(Input(key="font_size", text="Размер текста (sp)", default=self._str("font_size", "15")))
+        s.append(Switch(key="show_chips", text="Быстрые подсказки", default=True))
+
+        s.append(Header(text="Данные"))
+        s.append(Text(text="Очистить историю чата", icon="msg_delete", on_click=self.clear_history_cmd))
+        s.append(Text(text="Очистить стек отмены", icon="msg_delete", on_click=self.clear_undo_cmd))
+        return s
+
+    # ------------------------------------------------ settings actions
+    def _bulletin(self, kind, msg):
+        def go():
+            frag = get_last_fragment()
+            if not frag:
+                return
+            try:
+                if kind == "ok":
+                    BulletinHelper.show_success(msg, frag)
+                elif kind == "err":
+                    BulletinHelper.show_error(msg, frag)
+                else:
+                    BulletinHelper.show_info(msg, frag)
+            except Exception:
+                pass
+        _post(go)
+
+    def apply_button_cmd(self, v=None):
+        _post(self.ensure_button)
+        self._bulletin("ok", "Кнопка обновлена")
+
+    def reset_pos(self, v=None):
+        self.set_setting("btn_x", 1.0)
+        self.set_setting("btn_y", 0.7)
+        self._save()
+        _post(self.ensure_button)
+        self._bulletin("ok", "Позиция сброшена")
+
+    def clear_history_cmd(self, v=None):
+        self.history = []
+        self.set_setting("chat_history", "")
+        self._save()
+        self._bulletin("ok", "История очищена")
+
+    def clear_undo_cmd(self, v=None):
+        self.undo = []
+        self._save_undo()
+        self._bulletin("ok", "Стек отмены очищен")
+
+    def test_connection(self, v=None):
+        if not self._str("api_key", "").strip() and self._provider()[1] != "openai":
+            self._bulletin("err", "Сначала укажите API ключ")
+            return
+        self._bulletin("info", "Проверяю подключение…")
+
+        def work():
+            text, err = self._ask([{"role": "user", "content": "Reply with the single word: OK"}],
+                                  "You are a connectivity test. Reply with OK.")
+            if err:
+                self._bulletin("err", err[:180])
+            else:
+                self._bulletin("ok", "Работает! Ответ: " + (text or "")[:40])
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------ image for button
+    def _data_dir(self):
+        d = os.path.join(str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath()), "ai_assist")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    # ------------------------------------------------ вложения
+    def pick_attach(self, mode="file"):
+        try:
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag else None
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("image/*" if mode == "image" else "*/*")
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            try:
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+            except Exception:
+                pass
+            act.startActivityForResult(intent, REQ_ATTACH)
+        except Exception as e:
+            self._toast("Не удалось открыть выбор файла: %s" % e)
+
+    def on_attach_picked(self, data):
+        uris = []
+        try:
+            cd = data.getClipData()
+            if cd is not None:
+                for i in range(int(cd.getItemCount())):
+                    uris.append(cd.getItemAt(i).getUri())
+            elif data.getData() is not None:
+                uris.append(data.getData())
+        except Exception:
+            pass
+        uris = [u for u in uris if u is not None][:5]
+        if not uris:
+            return
+        self._toast("Загружаю вложения…")
+
+        def work():
+            for u in uris:
+                try:
+                    att, err = self._read_attachment(u)
+                except Exception as e:
+                    att, err = None, "Ошибка вложения: %s" % e
+
+                def fin(att=att, err=err):
+                    if att:
+                        self._pending.append(att)
+                        self._refresh_att()
+                    elif err:
+                        self._toast(err[:160])
+                _post(fin)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _prep_image(self, raw):
+        path = os.path.join(self._data_dir(), "att_tmp.img")
+        with open(path, "wb") as f:
+            f.write(raw)
+        try:
+            o = BitmapFactory.Options()
+            o.inJustDecodeBounds = True
+            BitmapFactory.decodeFile(path, o)
+            w, h = int(o.outWidth), int(o.outHeight)
+            sample = 1
+            while max(w, h) / (sample * 2) >= 1280:
+                sample *= 2
+            o2 = BitmapFactory.Options()
+            o2.inSampleSize = sample
+            bmp = BitmapFactory.decodeFile(path, o2)
+        finally:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        if bmp is None:
+            raise ValueError("не удалось прочитать картинку")
+        bw, bh = int(bmp.getWidth()), int(bmp.getHeight())
+        m = max(bw, bh)
+        if m > 1280:
+            sc = 1280.0 / m
+            bmp = Bitmap.createScaledBitmap(bmp, int(bw * sc), int(bh * sc), True)
+        from java.io import ByteArrayOutputStream
+        bos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos)
+        data = bytes(bos.toByteArray())
+        return base64.b64encode(data).decode("ascii"), bmp
+
+    def _read_attachment(self, uri):
+        cr = ApplicationLoader.applicationContext.getContentResolver()
+        name = "file"
+        try:
+            cur = cr.query(uri, None, None, None, None)
+            if cur is not None:
+                try:
+                    if cur.moveToFirst():
+                        i = int(cur.getColumnIndex("_display_name"))
+                        if i >= 0:
+                            name = str(cur.getString(i))
+                finally:
+                    cur.close()
+        except Exception:
+            pass
+        mime = str(cr.getType(uri) or "")
+        ext = os.path.splitext(name)[1].lower().lstrip(".")
+        ins = cr.openInputStream(uri)
+        buf = jarray(jbyte)(65536)
+        chunks, total = [], 0
+        while True:
+            n = ins.read(buf)
+            if n <= 0:
+                break
+            chunks.append(bytes(buf)[:n])
+            total += n
+            if total > 12 * 1024 * 1024:
+                ins.close()
+                return None, "Файл «%s» больше 12 МБ" % name
+        ins.close()
+        raw = b"".join(chunks)
+        att = {"id": "a%d%d" % (int(time.time() * 1000), len(self._blobs)), "name": name, "mime": mime,
+               "bmp": None}
+        if mime.startswith("image/") or ext in ("jpg", "jpeg", "png", "webp"):
+            try:
+                b64, bmp = self._prep_image(raw)
+                att.update(kind="image", mime="image/jpeg", data=b64, bmp=bmp)
+            except Exception as e:
+                if len(raw) <= 3500000 and mime in ("image/jpeg", "image/png", "image/webp"):
+                    att.update(kind="image", data=base64.b64encode(raw).decode("ascii"))
+                else:
+                    return None, "Не удалось обработать фото: %s" % e
+            return att, None
+        if mime == "application/pdf" or ext == "pdf":
+            if len(raw) > 10 * 1024 * 1024:
+                return None, "PDF больше 10 МБ"
+            att.update(kind="pdf", mime="application/pdf", data=base64.b64encode(raw).decode("ascii"))
+            return att, None
+        if mime.startswith("text/") or ext in TEXT_EXT or mime in ("application/json", "application/xml", "application/javascript"):
+            if b"\x00" in raw[:2000]:
+                return None, "«%s» — бинарный файл" % name
+            att.update(kind="text", data=raw.decode("utf-8", errors="replace")[:40000])
+            return att, None
+        return None, "Формат «%s» не поддерживается (фото, PDF и текстовые файлы)" % (ext or mime or "?")
+
+    def _remove_att(self, a):
+        try:
+            self._pending.remove(a)
+        except Exception:
+            pass
+        self._refresh_att()
+
+    def _refresh_att(self):
+        if not self.ui or "att_box" not in self.ui:
+            return
+        act, th = self._ctx, self._th
+        box = self.ui["att_box"]
+        box.removeAllViews()
+        for a in list(self._pending):
+            icon = {"image": "🖼", "pdf": "📕"}.get(a.get("kind"), "📄")
+            nm = str(a.get("name", "файл"))
+            nm = nm if len(nm) <= 18 else nm[:15] + "…"
+            chip = self._pill(act, "%s %s  ✕" % (icon, nm), th["surface2"], th["text"],
+                              (lambda x=a: self._remove_att(x)),
+                              stroke=mix(th["border"], th["accent"], 0.5), pad_h=12, pad_v=6, text_size=12.0)
+            lp = LinearLayout.LayoutParams(-2, -2)
+            lp.setMargins(0, 0, dp(act, 6), 0)
+            box.addView(chip, lp)
+        self.ui["att_hs"].setVisibility(0 if self._pending else 8)
+        try:
+            self.ui["refresh_send"]()
+        except Exception:
+            pass
+
+    def show_image_viewer(self, bmps, idx=0):
+        try:
+            act = self._ctx
+            D = lambda v: dp(act, v)
+            vd = Dialog(act)
+            vd.requestWindowFeature(1)
+            frame = FrameLayout(act)
+            frame.setBackgroundColor(C("#000000"))
+            iv = ImageView(act)
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER)
+            frame.addView(iv, FrameLayout.LayoutParams(-1, -1))
+            st = {"i": max(0, min(idx, len(bmps) - 1))}
+            cnt = TextView(act)
+            cnt.setTextColor(C("#FFFFFF"))
+            cnt.setTextSize(2, 14.0)
+            cnt.setPadding(D(14), D(6), D(14), D(6))
+            cnt.setBackground(make_bg(act, color="#333333", radius=14))
+            clp = FrameLayout.LayoutParams(-2, -2)
+            clp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL
+            clp.setMargins(0, D(40), 0, 0)
+            frame.addView(cnt, clp)
+
+            def show():
+                iv.setImageBitmap(bmps[st["i"]])
+                cnt.setText("%d / %d" % (st["i"] + 1, len(bmps)))
+
+            def step(d):
+                st["i"] = (st["i"] + d) % len(bmps)
+                show()
+
+            def mk(txt, grav, cb, top=None):
+                t = TextView(act)
+                t.setText(txt)
+                t.setGravity(Gravity.CENTER)
+                t.setTextColor(C("#FFFFFF"))
+                t.setTextSize(2, 24.0)
+                t.setBackground(make_bg(act, color="#333333", oval=True))
+                t.setOnClickListener(_Click(cb))
+                lp = FrameLayout.LayoutParams(D(44), D(44))
+                lp.gravity = grav
+                lp.setMargins(D(12), D(40) if top else 0, D(12), 0)
+                frame.addView(t, lp)
+            mk("✕", Gravity.TOP | Gravity.RIGHT, lambda: vd.dismiss(), top=True)
+            if len(bmps) > 1:
+                mk("‹", Gravity.LEFT | Gravity.CENTER_VERTICAL, lambda: step(-1))
+                mk("›", Gravity.RIGHT | Gravity.CENTER_VERTICAL, lambda: step(1))
+            else:
+                cnt.setVisibility(8)
+            iv.setOnClickListener(_Click(lambda: vd.dismiss()))
+            show()
+            vd.setContentView(frame, FrameLayout.LayoutParams(-1, -1))
+            w = vd.getWindow()
+            w.setBackgroundDrawable(ColorDrawable(C("#000000")))
+            w.setLayout(-1, -1)
+            w.setDimAmount(0.0)
+            vd.show()
+            try:
+                w.setLayout(-1, -1)
+                frame.setAlpha(0.0)
+                frame.animate().alpha(1.0).setDuration(180).start()
+            except Exception:
+                pass
+        except Exception as e:
+            self._toast("Не удалось открыть фото: %s" % e)
+
+    def _rerender_all(self):
+        if not self.ui:
+            return
+        self.ui["box"].removeAllViews()
+        self.ui["typing"] = None
+        if not self.history:
+            self._add_welcome()
+        else:
+            for i in range(len(self.history)):
+                self._render(i)
+
+    def _show_edit_bar(self, flag):
+        if self.ui and self.ui.get("edit_bar") is not None:
+            self.ui["edit_bar"].setVisibility(0 if flag else 8)
+
+    def cancel_edit(self):
+        self._edit_idx = None
+        self._pending = []
+        self._show_edit_bar(False)
+        if self.ui:
+            try:
+                self.ui["inp"].setText("")
+            except Exception:
+                pass
+        self._refresh_att()
+
+    def edit_message(self, mi):
+        """Не удаляет диалог: текст возвращается в поле, а при отправке заменяет это сообщение и всё после него."""
+        try:
+            m = self.history[mi]
+        except Exception:
+            return
+        if m.get("role") != "user" or not self.ui:
+            return
+        if self._busy:
+            self.cancel_request()
+        text = m.get("content", "")
+        self._pending = [self._blobs[a["id"]] for a in (m.get("att") or []) if a.get("id") in self._blobs]
+        self._edit_idx = mi
+        self._show_edit_bar(True)
+        inp = self.ui["inp"]
+        inp.setText(text)
+        try:
+            inp.setSelection(len(text))
+        except Exception:
+            pass
+        inp.requestFocus()
+        self._refresh_att()
+
+    def pick_image(self, v=None):
+        try:
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag else None
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("image/*")
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            act.startActivityForResult(intent, REQ_PICK)
+        except Exception as e:
+            self._bulletin("err", "Не удалось открыть галерею: %s" % e)
+
+    def on_image_picked(self, data):
+        try:
+            uri = data.getData()
+            if uri is None:
+                return
+            cr = ApplicationLoader.applicationContext.getContentResolver()
+            ins = cr.openInputStream(uri)
+            path = os.path.join(self._data_dir(), "btn_%d.img" % int(time.time()))
+            buf = jarray(jbyte)(65536)
+            with open(path, "wb") as f:
+                while True:
+                    n = ins.read(buf)
+                    if n <= 0:
+                        break
+                    f.write(bytes(buf)[:n])
+            ins.close()
+            old = self._str("btn_image_path", "")
+            self.set_setting("btn_image_path", path)
+            self._save()
+            if old and old != path and os.path.exists(old):
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+            _post(self.ensure_button, 300)
+            self._bulletin("ok", "Фото установлено")
+        except Exception as e:
+            self._bulletin("err", "Ошибка фото: %s" % e)
+
+    def clear_image(self, v=None):
+        old = self._str("btn_image_path", "")
+        self.set_setting("btn_image_path", "")
+        self._save()
+        if old and os.path.exists(old):
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        _post(self.ensure_button)
+        self._bulletin("ok", "Фото убрано")
+
+    # ------------------------------------------------ floating button
+    def _remove_button(self):
+        try:
+            if self.btn is not None:
+                p = self.btn.getParent()
+                if p is not None:
+                    p.removeView(self.btn)
+        except Exception:
+            pass
+        self.btn = None
+
+    def ensure_button(self):
+        if not self._alive:
+            return
+        try:
+            self._remove_button()
+            if not self._bool("btn_enabled", True):
+                return
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag else None
+            if act is None:
+                return
+            parent = act.findViewById(16908290)  # android.R.id.content
+            if parent is None:
+                return
+
+            dm = act.getResources().getDisplayMetrics()
+            size = dp(act, self._int("btn_size", 56, 24, 120))
+            corner = self._int("btn_corner", 50, 0, 50)
+            c1 = self._hex("btn_color", "#7C5CFF")
+            c2 = self._hex_opt("btn_color2")
+            border = self._int("btn_border", 0, 0, 12)
+            bcol = self._hex("btn_border_color", "#FFFFFF")
+            radius_dp = (size / dm.density) * corner / 100.0
+
+            btn = FrameLayout(act)
+            btn.setBackground(make_bg(act, color=c1, radius=radius_dp,
+                                      grad=(c1, c2) if c2 else None,
+                                      stroke=bcol, stroke_dp=border))
+            img_path = self._str("btn_image_path", "")
+            shown_img = False
+            if img_path and os.path.exists(img_path):
+                try:
+                    opts = BitmapFactory.Options()
+                    opts.inJustDecodeBounds = True
+                    BitmapFactory.decodeFile(img_path, opts)
+                    sample = 1
+                    while opts.outWidth / (sample * 2) >= size * 2 and opts.outHeight / (sample * 2) >= size * 2:
+                        sample *= 2
+                    opts2 = BitmapFactory.Options()
+                    opts2.inSampleSize = sample
+                    bmp = BitmapFactory.decodeFile(img_path, opts2)
+                    if bmp is not None:
+                        iv = ImageView(act)
+                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP)
+                        iv.setImageBitmap(bmp)
+                        btn.addView(iv, FrameLayout.LayoutParams(-1, -1))
+                        shown_img = True
+                except Exception:
+                    shown_img = False
+            if not shown_img:
+                tv = TextView(act)
+                tv.setText(self._str("btn_icon", "✨") or "✨")
+                tv.setGravity(Gravity.CENTER)
+                tv.setTextColor(C("#FFFFFF"))
+                tv.setTextSize(2, float(max(10, size / dm.density * 0.42)))
+                btn.addView(tv, FrameLayout.LayoutParams(-1, -1))
+            btn.setClipToOutline(True)
+            btn.setAlpha(self._int("btn_opacity", 100, 10, 100) / 100.0)
+            if self._bool("btn_shadow", True):
+                btn.setElevation(float(dp(act, 6)))
+
+            W, H = dm.widthPixels, dm.heightPixels
+            fx = float(self.get_setting("btn_x", 1.0) or 1.0)
+            fy = float(self.get_setting("btn_y", 0.7) or 0.7)
+            margin = dp(act, 4)
+            parent.addView(btn, FrameLayout.LayoutParams(size, size))
+            btn.setX(float(margin + fx * (W - size - 2 * margin)))
+            btn.setY(float(max(dp(act, 40), fy * (H - size - dp(act, 90)))))
+            btn.setOnTouchListener(_Touch(self._make_touch(size, dm)))
+            self.btn = btn
+            self.btn_parent = parent
+        except Exception:
+            pass
+
+    def _make_touch(self, size, dm):
+        st = {"rx": 0.0, "ry": 0.0, "vx": 0.0, "vy": 0.0, "moved": False}
+
+        def on_touch(v, e):
+            a = e.getAction()
+            slop = 8 * dm.density
+            if a == 0:  # DOWN
+                st["rx"], st["ry"] = e.getRawX(), e.getRawY()
+                st["vx"], st["vy"] = v.getX(), v.getY()
+                st["moved"] = False
+                try:
+                    v.getParent().requestDisallowInterceptTouchEvent(True)
+                    v.animate().scaleX(0.92).scaleY(0.92).setDuration(90).start()
+                except Exception:
+                    pass
+                return True
+            if a == 2:  # MOVE
+                dx, dy = e.getRawX() - st["rx"], e.getRawY() - st["ry"]
+                if not st["moved"] and (dx * dx + dy * dy) ** 0.5 > slop:
+                    st["moved"] = True
+                if st["moved"] and not self._bool("btn_lock", False):
+                    W, H = dm.widthPixels, dm.heightPixels
+                    nx = max(0.0, min(float(W - size), st["vx"] + dx))
+                    ny = max(0.0, min(float(H - size), st["vy"] + dy))
+                    v.setX(float(nx))
+                    v.setY(float(ny))
+                return True
+            if a in (1, 3):  # UP / CANCEL
+                try:
+                    v.animate().scaleX(1.0).scaleY(1.0).setDuration(120).start()
+                except Exception:
+                    pass
+                if a == 1 and not st["moved"]:
+                    _post(self.open_chat)
+                elif st["moved"] and not self._bool("btn_lock", False):
+                    W, H = dm.widthPixels, dm.heightPixels
+                    x, y = v.getX(), v.getY()
+                    margin = 4 * dm.density
+                    if self._bool("btn_snap", True):
+                        x = margin if (x + size / 2.0) < W / 2.0 else (W - size - margin)
+                        v.animate().x(float(x)).setDuration(180).start()
+                    span_x = max(1.0, W - size - 2 * margin)
+                    span_y = max(1.0, H - size - 90 * dm.density)
+                    self.set_setting("btn_x", max(0.0, min(1.0, (x - margin) / span_x)))
+                    self.set_setting("btn_y", max(0.0, min(1.0, y / span_y)))
+                    self._save()
+                return True
+            return False
+        return on_touch
+
+    # ------------------------------------------------ AI requests
+    def _provider(self):
+        return PROVIDERS[self._int("provider", 0, 0, len(PROVIDERS) - 1)]
+
+    def _plugins_dir(self):
+        ctrl = self._ctrl()
+        try:
+            pd = get_field(ctrl, "pluginsDir") if ctrl else None
+            if pd is not None:
+                p = str(pd.getAbsolutePath()) if hasattr(pd, "getAbsolutePath") else str(pd)
+                if p:
+                    return p
+        except Exception:
+            pass
+        return os.path.join(str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath()), "plugins")
+
+    def _list_plugins(self):
+        try:
+            ids = []
+            for fn in os.listdir(self._plugins_dir()):
+                if fn.endswith(".plugin") or fn.endswith(".py"):
+                    ids.append(os.path.splitext(fn)[0])
+            return sorted(set(ids))
+        except Exception:
+            return []
+
+    def _read_plugin(self, pid):
+        d = self._plugins_dir()
+        for ext in (".plugin", ".py"):
+            p = os.path.join(d, pid + ext)
+            if os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        return f.read()
+                except Exception:
+                    return None
+        return None
+
+    def _client_info(self):
+        try:
+            ctx = ApplicationLoader.applicationContext
+            pkg = str(ctx.getPackageName())
+            try:
+                label = str(ctx.getPackageManager().getApplicationLabel(ctx.getApplicationInfo()))
+            except Exception:
+                label = pkg
+            return "%s (package %s)" % (label, pkg)
+        except Exception:
+            return "unknown Telegram fork"
+
+    def _current_user_info(self):
+        try:
+            uc_cls = find_class("org.telegram.messenger.UserConfig")
+            if uc_cls:
+                acc = uc_cls.selectedAccount
+                u = uc_cls.getInstance(acc).getCurrentUser()
+                if u is not None:
+                    fn = str(getattr(u, "first_name", "") or "")
+                    ln = str(getattr(u, "last_name", "") or "")
+                    un = str(getattr(u, "username", "") or "")
+                    uid = getattr(u, "id", "")
+                    return f"id={uid}, name='{fn} {ln}'.strip(), username=@{un}"
+        except Exception:
+            pass
+        return "unknown"
+
+    def _system(self, user_text):
+        s = SYSTEM_PROMPT
+        s += "\n\nClient app: " + self._client_info()
+        s += "\nCurrent Telegram user: " + self._current_user_info()
+        ids = [i for i in self._list_plugins() if i not in PROTECTED_IDS]
+        s += "\nInstalled plugin ids: " + (", ".join(ids) if ids else "none")
+        low = (user_text or "").lower()
+        for pid in ids:
+            if len(pid) >= 4 and pid.lower() in low:
+                code = self._read_plugin(pid)
+                if code:
+                    s += "\n\nCurrent code of plugin %s:\n%s" % (pid, code[:12000])
+        extra = self._str("extra_prompt", "").strip()
+        if extra:
+            s += "\n\nAdditional user instructions:\n" + extra
+        return s
+
+    def _api_history(self):
+        n = self._int("history_len", 20, 2, 80)
+        msgs = []
+        keep = set()
+        for m in reversed(self.history[-n:]):
+            for a in (m.get("att") or []):
+                if a.get("kind") in ("image", "pdf") and len(keep) < 4:
+                    keep.add(a.get("id"))
+        for m in self.history[-n:]:
+            if m.get("role") not in ("user", "assistant"):
+                continue
+            c = m.get("content", "")
+            binaries = []
+            for a in (m.get("att") or []):
+                b = self._blobs.get(a.get("id"))
+                nm = a.get("name", "файл")
+                if b is None:
+                    c += "\n[вложение «%s» больше недоступно]" % nm
+                elif b.get("kind") == "text":
+                    c += "\n\n[Файл «%s»]\n```\n%s\n```" % (nm, b.get("data", ""))
+                elif a.get("id") in keep:
+                    binaries.append(b)
+                else:
+                    c += "\n[ранее было вложение «%s»]" % nm
+            if binaries and not c.strip():
+                c = "Посмотри вложение."
+            if not c.strip():
+                c = "(пусто)"
+            if m["role"] == "assistant" and m.get("st"):
+                notes = []
+                for k, v in m["st"].items():
+                    notes.append("op#%s: %s%s" % (k, v.get("s"), (" - " + str(v.get("msg"))[:3000]) if v.get("msg") else ""))
+                c += "\n\n[system note: " + "; ".join(notes) + "]"
+            if msgs and msgs[-1]["role"] == m["role"]:
+                msgs[-1]["content"] += "\n\n" + c
+                msgs[-1]["att"].extend(binaries)
+            else:
+                msgs.append({"role": m["role"], "content": c, "att": binaries})
+        while msgs and msgs[0]["role"] != "user":
+            msgs.pop(0)
+        return msgs
+
+    def _http(self, url, headers, payload):
+        proxy = self._str("proxy", "").strip()
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        return requests.post(url, json=payload, headers=headers,
+                             timeout=self._int("timeout", 90, 5, 600), proxies=proxies)
+
+    @staticmethod
+    def _err_text(resp):
+        try:
+            j = resp.json()
+            e = j.get("error", j)
+            if isinstance(e, dict):
+                return str(e.get("message", e))
+            return str(e)
+        except Exception:
+            return resp.text[:200]
+
+    def _conv(self, kind, m):
+        atts = m.get("att") or []
+        if not atts:
+            return {"role": m["role"], "content": m["content"]}
+        if kind == "anthropic":
+            parts = []
+            for a in atts:
+                src = {"type": "base64", "media_type": a["mime"], "data": a["data"]}
+                parts.append({"type": "image" if a["kind"] == "image" else "document", "source": src})
+            parts.append({"type": "text", "text": m["content"]})
+            return {"role": m["role"], "content": parts}
+        parts = [{"type": "text", "text": m["content"]}]
+        note = ""
+        for a in atts:
+            if a["kind"] == "image":
+                parts.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (a["mime"], a["data"])}})
+            else:
+                note += "\n[PDF «%s» не поддерживается этим провайдером]" % a.get("name", "")
+        if note:
+            parts[0]["text"] += note
+        return {"role": m["role"], "content": parts}
+
+    def _ask(self, msgs, system):
+        name, kind, def_ep, def_model = self._provider()
+        key = self._str("api_key", "").strip()
+        endpoint = self._str("endpoint", "").strip() or def_ep
+        model = self._str("model", "").strip() or def_model
+        if not endpoint:
+            return None, "Укажите Endpoint в настройках"
+        if not model:
+            return None, "Укажите название модели в настройках"
+        if not endpoint.startswith("http"):
+            endpoint = "https://" + endpoint
+        endpoint = endpoint.rstrip("/")
+        temp = self._str("temperature", "").strip()
+        try:
+            temp_v = float(temp) if temp else None
+        except Exception:
+            temp_v = None
+        max_tok = self._int("max_tokens", 4096, 64, 64000)
+        try:
+            if kind == "anthropic":
+                url = endpoint + ("" if endpoint.endswith("/messages") else "/messages")
+                payload = {"model": model, "max_tokens": max_tok, "system": system,
+                           "messages": [self._conv("anthropic", m) for m in msgs]}
+                if temp_v is not None:
+                    payload["temperature"] = temp_v
+                headers = {"x-api-key": key, "anthropic-version": "2023-06-01",
+                           "content-type": "application/json"}
+                r = self._http(url, headers, payload)
+                if r.status_code != 200:
+                    return None, "Ошибка %d: %s" % (r.status_code, self._err_text(r))
+                parts = r.json().get("content", [])
+                return "".join(p.get("text", "") for p in parts if p.get("type") == "text").strip(), None
+            if kind == "gemini":
+                url = "%s/models/%s:generateContent" % (endpoint, model)
+                contents = [{"role": "user" if m["role"] == "user" else "model",
+                             "parts": [{"text": m["content"]}] + [
+                                 {"inline_data": {"mime_type": a["mime"], "data": a["data"]}}
+                                 for a in (m.get("att") or [])]} for m in msgs]
+                payload = {"system_instruction": {"parts": [{"text": system}]}, "contents": contents,
+                           "generationConfig": {"maxOutputTokens": max_tok}}
+                if temp_v is not None:
+                    payload["generationConfig"]["temperature"] = temp_v
+                r = self._http(url, {"x-goog-api-key": key, "content-type": "application/json"}, payload)
+                if r.status_code != 200:
+                    return None, "Ошибка %d: %s" % (r.status_code, self._err_text(r))
+                cand = r.json()["candidates"][0]["content"]["parts"]
+                return "".join(p.get("text", "") for p in cand).strip(), None
+            # OpenAI-совместимый
+            url = endpoint + ("" if endpoint.endswith("/chat/completions") else "/chat/completions")
+            payload = {"model": model, "messages": [{"role": "system", "content": system}] + [self._conv("openai", m) for m in msgs]}
+            if temp_v is not None:
+                payload["temperature"] = temp_v
+            headers = {"content-type": "application/json"}
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            r = self._http(url, headers, payload)
+            if r.status_code != 200:
+                return None, "Ошибка %d: %s" % (r.status_code, self._err_text(r))
+            return r.json()["choices"][0]["message"]["content"].strip(), None
+        except requests.exceptions.RequestException as e:
+            return None, "Ошибка сети: %s" % e
+        except Exception as e:
+            return None, "Ошибка: %s" % e
+
+    # ------------------------------------------------ plugin controller & exec
+    CTRL_CLASSES = (
+        "com.exteragram.messenger.plugins.PluginsController",
+        "com.radolyn.ayugram.plugins.PluginsController",
+        "com.ayugram.plugins.PluginsController",
+        "org.telegram.messenger.plugins.PluginsController",
+    )
+
+    def _ctrl(self):
+        for cn in self.CTRL_CLASSES:
+            try:
+                cls = find_class(cn)
+                if cls:
+                    inst = cls.getInstance()
+                    if inst is not None:
+                        return inst
+            except Exception:
+                continue
+        return None
+
+    def _try_calls(self, obj, names, arglists):
+        if obj is None:
+            return False
+        for n in names:
+            fn = getattr(obj, n, None)
+            if fn is None:
+                continue
+            for args in arglists:
+                try:
+                    fn(*args)
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def _ctrl_methods(self, ctrl):
+        out = []
+        try:
+            cls = ctrl.getClass()
+            while cls is not None and str(cls.getName()) != "java.lang.Object":
+                for m in cls.getDeclaredMethods():
+                    try:
+                        out.append((str(m.getName()), [str(t.getSimpleName()) for t in m.getParameterTypes()], m))
+                    except Exception:
+                        pass
+                cls = cls.getSuperclass()
+        except Exception:
+            pass
+        return out
+
+    @staticmethod
+    def _sig(name, pt):
+        ab = {"String": "S", "File": "F", "boolean": "b", "Boolean": "b", "int": "i", "long": "l"}
+        return name + "(" + ",".join(ab.get(t, t) for t in pt) + ")"
+
+    def _ctrl_load(self, path, pid):
+        """В этом клиенте нет метода loadPlugin(file). Вызывать init()/restart() нельзя: они
+        перезапускают движок плагинов и приводят к безопасному режиму. Единственный безопасный
+        способ - штатное окно установки showInstallDialog(BaseFragment, String)."""
+        ctrl = self._ctrl()
+        if ctrl is None:
+            return None, "Контроллер плагинов клиента не найден."
+        frag = None
+        try:
+            frag = get_last_fragment()
+        except Exception:
+            pass
+        if frag is None:
+            return None, "Нет активного экрана для окна установки."
+        for name, pt, m in self._ctrl_methods(ctrl):
+            if name == "showInstallDialog" and pt == ["BaseFragment", "String"]:
+                try:
+                    m.setAccessible(True)
+                    m.invoke(ctrl, frag, path)
+                    return "dialog", "Откроется окно установки: нажмите «Установить»."
+                except Exception as e:
+                    return None, "Окно установки не открылось: %s" % str(e)[:120]
+        return None, "В клиенте нет showInstallDialog(BaseFragment, String)."
+
+    def _ctrl_unload(self, pid):
+        return self._try_calls(self._ctrl(), ("unloadPlugin", "unloadPluginById", "deletePlugin", "removePlugin"),
+                               [(pid,)])
+
+    def _ctrl_enable(self, pid, flag):
+        return self._try_calls(self._ctrl(), ("setPluginEnabled",), [(pid, bool(flag))])
+
+    def _is_loaded(self, pid):
+        ctrl = self._ctrl()
+        if ctrl is None:
+            return None
+        try:
+            cls = ctrl.getClass()
+            while cls is not None and str(cls.getName()) != "java.lang.Object":
+                for f in cls.getDeclaredFields():
+                    try:
+                        f.setAccessible(True)
+                        v = f.get(ctrl)
+                        if v is not None and "Map" in str(v.getClass().getName()) and bool(v.containsKey(pid)):
+                            return True
+                    except Exception:
+                        pass
+                cls = cls.getSuperclass()
+        except Exception:
+            pass
+        return None
+
+    def _write_plugin(self, pid, code):
+        d = self._plugins_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, pid + ".plugin")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        return path
+
+    def _remove_plugin_files(self, pid):
+        d = self._plugins_dir()
+        for ext in (".plugin", ".py"):
+            p = os.path.join(d, pid + ext)
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    def _run_inline_code(self, code):
+        try:
+            compile(code, "<ai_exec>", "exec")
+        except SyntaxError as e:
+            return False, "Синтаксическая ошибка (строка %s): %s" % (e.lineno, e.msg)
+        env = {
+            "__builtins__": __builtins__,
+            "find_class": find_class,
+            "get_last_fragment": get_last_fragment,
+            "BulletinHelper": BulletinHelper,
+            "ApplicationLoader": ApplicationLoader,
+            "dynamic_proxy": dynamic_proxy,
+            "jarray": jarray,
+            "jint": jint,
+            "jfloat": jfloat,
+            "jbyte": jbyte,
+        }
+        env_err = None
+        try:
+            env.update(_tg_env())
+        except Exception as e:
+            env_err = "%s: %s" % (type(e).__name__, e)
+        try:
+            exec(code, env, env)
+        except Exception as e:
+            text = "%s: %s" % (type(e).__name__, e)
+            if env_err:
+                text += " (хелперы Telegram не загрузились: %s)" % env_err
+            return False, "Ошибка выполнения: " + text[:400]
+        res = env.get("result")
+        return True, (str(res)[:4000] if res else "Команда выполнена без ошибок")
+
+    def apply_op(self, op):
+        """Возвращает (ok, сообщение, запись_для_отмены)"""
+        kind, pid = op["kind"], op["id"]
+        if pid in PROTECTED_IDS:
+            return False, "Этот плагин защищён от изменений", None
+        try:
+            if kind == "exec":
+                code = op["code"] or ""
+                if not code.strip():
+                    return False, "Пустой код команды", None
+                ok, msg = self._run_inline_code(code)
+                return ok, msg, None
+            if kind in ("create", "update"):
+                code = op["code"] or ""
+                if not code.strip():
+                    return False, "Пустой код плагина", None
+                try:
+                    compile(code, pid, "exec")
+                except SyntaxError as e:
+                    return False, "Синтаксическая ошибка (строка %s): %s" % (e.lineno, e.msg), None
+                m = re.search(r"__id__\s*=\s*[\"']([A-Za-z0-9_]+)[\"']", code)
+                if not m:
+                    return False, "В коде нет __id__", None
+                real = m.group(1)
+                if real in PROTECTED_IDS:
+                    return False, "Нельзя перезаписывать защищённый плагин", None
+                prev = self._read_plugin(real)
+                if prev is not None:
+                    self._ctrl_unload(real)
+                path = self._write_plugin(real, code)
+                loaded, diag = self._ctrl_load(path, real)
+                rec = {"type": "update" if prev is not None else "create", "id": real, "prev": prev,
+                       "title": op.get("name", real), "ts": time.time()}
+                self._push_undo(rec)
+                if loaded == "dialog":
+                    return True, "Плагин «%s» создан (%s). %s" % (op.get("name", real), real + ".plugin", diag), rec
+                if loaded is True:
+                    return True, "Плагин «%s» установлен и загружен. %s" % (op.get("name", real), diag), rec
+                return False, ("Файл плагина записан (%s), но клиент НЕ подтвердил загрузку. %s "
+                               "Откройте Настройки → Плагины: включите его там или перезапустите приложение."
+                               % (path, diag)), rec
+            if kind == "delete":
+                prev = self._read_plugin(pid)
+                if prev is None:
+                    return False, "Плагин не найден", None
+                self._ctrl_unload(pid)
+                self._remove_plugin_files(pid)
+                rec = {"type": "delete", "id": pid, "prev": prev, "title": pid, "ts": time.time()}
+                self._push_undo(rec)
+                return True, "Плагин «%s» удалён" % pid, rec
+            if kind in ("enable", "disable"):
+                flag = kind == "enable"
+                if not self._ctrl_enable(pid, flag):
+                    return False, "Не удалось переключить плагин (API недоступен)", None
+                rec = {"type": "toggle", "id": pid, "prev": (not flag), "title": pid, "ts": time.time()}
+                self._push_undo(rec)
+                return True, "Плагин «%s» %s" % (pid, "включён" if flag else "выключен"), rec
+        except Exception as e:
+            return False, "Ошибка: %s" % e, None
+        return False, "Неизвестная операция", None
+
+    def undo_record(self, rec):
+        try:
+            t, pid, prev = rec["type"], rec["id"], rec.get("prev")
+            if t == "create":
+                self._ctrl_unload(pid)
+                self._remove_plugin_files(pid)
+            elif t == "update":
+                self._ctrl_unload(pid)
+                path = self._write_plugin(pid, prev or "")
+                self._ctrl_load(path, pid)
+            elif t == "delete":
+                path = self._write_plugin(pid, prev or "")
+                self._ctrl_load(path, pid)
+            elif t == "toggle":
+                self._ctrl_enable(pid, bool(prev))
+            self.undo = [r for r in self.undo if r.get("ts") != rec.get("ts")]
+            self._save_undo()
+            return True
+        except Exception:
+            return False
+
+    def _undo_path(self):
+        return os.path.join(self._data_dir(), "undo.json")
+
+    def _load_undo(self):
+        try:
+            with open(self._undo_path(), "r", encoding="utf-8") as f:
+                self.undo = json.load(f)
+        except Exception:
+            self.undo = []
+
+    def _save_undo(self):
+        try:
+            with open(self._undo_path(), "w", encoding="utf-8") as f:
+                json.dump(self.undo[-30:], f)
+        except Exception:
+            pass
+
+    def _push_undo(self, rec):
+        self.undo.append(rec)
+        self.undo = self.undo[-30:]
+        self._save_undo()
+
+    # ------------------------------------------------ chat logic
+    def _save_history(self):
+        try:
+            self.history = self.history[-80:]
+            self.set_setting("chat_history", json.dumps(self.history, ensure_ascii=False))
+            self._save()
+        except Exception:
+            pass
+
+    def _toast(self, msg):
+        try:
+            Toast.makeText(self._ctx or ApplicationLoader.applicationContext, msg, 0).show()
+        except Exception:
+            pass
+
+    def _copy_text(self, text):
+        try:
+            ctx = self._ctx or ApplicationLoader.applicationContext
+            cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+            cm.setPrimaryClip(ClipData.newPlainText("AI Assistant", text))
+            self._toast("Скопировано в буфер обмена")
+        except Exception:
+            pass
+
+    def send_user(self, text):
+        text = (text or "").strip()
+        atts = list(self._pending)
+        if (not text and not atts) or self._busy:
+            return
+        self._pending = []
+        if self._edit_idx is not None:
+            i = self._edit_idx
+            self._edit_idx = None
+            self._show_edit_bar(False)
+            if 0 <= i < len(self.history):
+                self.history = self.history[:i]
+                self._rerender_all()
+        meta = []
+        for a in atts:
+            self._blobs[a["id"]] = a
+            if a.get("kind") == "image":
+                self._save_thumb(a)
+            meta.append({"id": a["id"], "name": a.get("name", "файл"), "kind": a.get("kind")})
+        while len(self._blobs) > 12:
+            self._blobs.pop(next(iter(self._blobs)))
+        msg = {"role": "user", "content": text, "ts": int(time.time())}
+        if meta:
+            msg["att"] = meta
+        self.history.append(msg)
+        self._save_history()
+        self._refresh_att()
+        self._render(len(self.history) - 1)
+        self._start_request()
+
+    def _start_request(self):
+        text = ""
+        for m_ in reversed(self.history):
+            if m_.get("role") == "user":
+                text = m_.get("content", "")
+                break
+        self._set_busy(True)
+        self._req += 1
+        rid = self._req
+        system = self._system(text)
+        msgs = self._api_history()
+
+        def work():
+            reply, err = self._ask(msgs, system)
+            _post(lambda: self._on_reply(rid, reply, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def regenerate(self):
+        if self._busy or not self.history or self.history[-1].get("role") != "assistant":
+            return
+        self.history.pop()
+        self._save_history()
+        self._rerender_all()
+        self._start_request()
+
+    def cycle_theme(self):
+        presets = [(0, "#7C5CFF", "#2EC4F1"), (0, "#FF5C9D", "#FFB86B"), (0, "#22C55E", "#2EC4F1"),
+                   (0, "#F59E0B", "#EF4444"), (1, "#7C5CFF", "#2EC4F1"), (1, "#EC4899", "#8B5CF6")]
+        cur = (self._int("theme", 0, 0, 2), self._str("accent", "#7C5CFF").upper(), self._str("accent2", "#2EC4F1").upper())
+        idx = -1
+        for i, (t_, a_, b_) in enumerate(presets):
+            if (t_, a_.upper(), b_.upper()) == cur:
+                idx = i
+        t_, a_, b_ = presets[(idx + 1) % len(presets)]
+        self.set_setting("theme", t_)
+        self.set_setting("accent", a_)
+        self.set_setting("accent2", b_)
+        self._save()
+        try:
+            self._dlg.dismiss()
+        except Exception:
+            pass
+        self._dlg = None
+        self.ui = None
+        _post(self.open_chat, 150)
+
+    def _on_reply(self, rid, reply, err):
+        if rid != self._req:
+            return
+        self._set_busy(False)
+        if err or not reply:
+            self._add_system_line("⚠️ " + (err or "Пустой ответ от ИИ"), error=True)
+            return
+        self.history.append({"role": "assistant", "content": reply, "ts": int(time.time())})
+        mi = len(self.history) - 1
+        self._reveal_mi = mi
+        if self._bool("auto_apply", False):
+            _, ops = parse_reply(reply)
+            for oi in range(len(ops)):
+                self._apply_idx(mi, oi)
+        self._save_history()
+        self._render(mi)
+
+    def cancel_request(self):
+        self._req += 1
+        self._set_busy(False)
+
+    def _apply_idx(self, mi, oi):
+        try:
+            _, ops = parse_reply(self.history[mi]["content"])
+            op = ops[oi]
+        except Exception:
+            return
+        if op["kind"] == "exec":
+            # выполняем в фоне: ждём настоящий ответ Telegram, UI не блокируем
+            self.history[mi].setdefault("st", {})[str(oi)] = {"s": "running", "msg": "", "ts": None}
+            self._save_history()
+
+            def work():
+                try:
+                    ok, msg, rec = self.apply_op(op)
+                except Exception as e:
+                    ok, msg, rec = False, "Ошибка: %s" % e, None
+
+                def fin():
+                    self.history[mi].setdefault("st", {})[str(oi)] = {
+                        "s": "applied" if ok else "error", "msg": msg, "ts": rec["ts"] if rec else None}
+                    self._save_history()
+                    f = self._card_fill.get((mi, oi))
+                    if f:
+                        f()
+                    self._refresh_undo()
+                    if not ok:
+                        self._toast(msg[:120])
+                _post(fin)
+            threading.Thread(target=work, daemon=True).start()
+            return
+        ok, msg, rec = self.apply_op(op)
+        self.history[mi].setdefault("st", {})[str(oi)] = {
+            "s": "applied" if ok else "error", "msg": msg, "ts": rec["ts"] if rec else None}
+        self._save_history()
+
+    def undo_last(self):
+        if not self.undo:
+            self._toast("Нечего отменять")
+            return
+        rec = self.undo[-1]
+        ok = self.undo_record(rec)
+        for m in self.history:
+            for k, v in (m.get("st") or {}).items():
+                if v.get("ts") == rec.get("ts"):
+                    v["s"] = "undone"
+        self._save_history()
+        self._add_system_line(("↩ Отменено: " if ok else "⚠️ Не удалось отменить: ") + str(rec.get("title")), error=not ok)
+        self._refresh_undo()
+
+    def new_chat(self):
+        self._edit_idx = None
+        self._show_edit_bar(False)
+        self.history = []
+        self._save_history()
+        self.cancel_request()
+        if self.ui:
+            self.ui["box"].removeAllViews()
+            self._add_welcome()
+
+    # ------------------------------------------------ chat UI
+    def _pill(self, act, text, bg, fg, cb, stroke=None, pad_h=14, pad_v=8, text_size=13.0):
+        tv = TextView(act)
+        tv.setText(text)
+        tv.setTextColor(C(fg))
+        tv.setTextSize(2, float(text_size))
+        tv.setTypeface(Typeface.DEFAULT_BOLD)
+        tv.setGravity(Gravity.CENTER)
+        tv.setPadding(dp(act, pad_h), dp(act, pad_v), dp(act, pad_h), dp(act, pad_v))
+        if isinstance(bg, tuple):
+            tv.setBackground(make_bg(act, radius=18, grad=bg))
+        else:
+            tv.setBackground(make_bg(act, color=bg, radius=18, stroke=stroke, stroke_dp=1 if stroke else 0))
+        tv.setOnClickListener(_Click(cb))
+        self._press(tv)
+        return tv
+
+    def _icon_btn(self, act, glyph, th, cb):
+        tv = TextView(act)
+        tv.setText(glyph)
+        tv.setGravity(Gravity.CENTER)
+        tv.setTextSize(2, 16.0)
+        tv.setTextColor(C(th["text"]))
+        tv.setBackground(make_bg(act, color=th["surface2"], radius=12))
+        tv.setOnClickListener(_Click(cb))
+        self._press(tv)
+        return tv
+
+    def _icon_btn2(self, act, kind, th, cb):
+        tv = TextView(act)
+        tv.setText({"plus": "+", "close": "✕", "theme": "🎨"}.get(kind, "•"))
+        tv.setGravity(Gravity.CENTER)
+        tv.setIncludeFontPadding(False)
+        tv.setTextSize(2, 22.0 if kind == "plus" else (15.0 if kind == "theme" else 16.0))
+        tv.setTextColor(C(th["text"]))
+        tv.setBackground(make_bg(act, color=th["surface2"], oval=True, stroke=mix(th["border"], th["surface2"], 0.4), stroke_dp=1))
+        tv.setOnClickListener(_Click(cb))
+        self._press(tv)
+        return tv
+
+    def _open_author(self):
+        try:
+            from android.net import Uri
+            act = self._ctx
+            it = Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=Mr_VozmezD1E"))
+            try:
+                it.setPackage(act.getPackageName())
+                act.startActivity(it)
+            except Exception:
+                it2 = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Mr_VozmezD1E"))
+                act.startActivity(it2)
+        except Exception as e:
+            self._toast("Не удалось открыть: %s" % e)
+        try:
+            fn = getattr(self, "_close_fn", None)
+            if fn:
+                fn()
+        except Exception:
+            pass
+
+    def _gem(self, act, th, size):
+        """Значок ИИ: градиентный шар с бликом, кольцом, большой звездой и искрами."""
+        try:
+            from android.graphics import LinearGradient, RadialGradient, Shader
+            d = act.getResources().getDisplayMetrics().density
+            px = max(48, int(size * d * 1.6))
+            bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            cv = Canvas(bmp)
+            pt = Paint()
+            pt.setAntiAlias(True)
+            c = px / 2.0
+            # внешнее цветное свечение
+            pt.setStyle(Paint.Style.FILL)
+            pt.setShader(RadialGradient(float(c), float(c), float(c),
+                         jarray(jint)([C("#00FFFFFF"), C("#00FFFFFF"), C("#" + "66" + th["accent2"].lstrip("#")[-6:]), C("#00" + th["accent2"].lstrip("#")[-6:])]),
+                         jarray(jfloat)([0.0, 0.62, 0.80, 1.0]), Shader.TileMode.CLAMP))
+            cv.drawCircle(float(c), float(c), float(c), pt)
+            pt.setShader(None)
+            R = c * 0.72
+            # шар
+            pt.setStyle(Paint.Style.FILL)
+            pt.setShader(LinearGradient(0.0, 0.0, float(px), float(px),
+                         jarray(jint)([C(mix(th["accent"], "#FFFFFF", 0.12)), C(th["accent"]), C(th["accent2"])]),
+                         None, Shader.TileMode.CLAMP))
+            cv.drawCircle(float(c), float(c), float(R), pt)
+            # мягкий блик сверху-слева
+            pt.setShader(RadialGradient(float(c * 0.7), float(c * 0.55), float(R * 0.95),
+                         jarray(jint)([C("#66FFFFFF"), C("#00FFFFFF")]), None, Shader.TileMode.CLAMP))
+            cv.drawCircle(float(c), float(c), float(R), pt)
+            # тонкое светлое кольцо
+            pt.setShader(None)
+            pt.setStyle(Paint.Style.STROKE)
+            pt.setStrokeWidth(float(max(1.5, px * 0.035)))
+            pt.setColor(C("#55FFFFFF"))
+            cv.drawCircle(float(c), float(c), float(R - px * 0.02), pt)
+            pt.setStyle(Paint.Style.FILL)
+
+            def star(cx, cy, r, k_, col):
+                pt.setColor(C(col))
+                k = r * k_
+                path = Path()
+                path.moveTo(float(cx), float(cy - r))
+                path.quadTo(float(cx + k), float(cy - k), float(cx + r), float(cy))
+                path.quadTo(float(cx + k), float(cy + k), float(cx), float(cy + r))
+                path.quadTo(float(cx - k), float(cy + k), float(cx - r), float(cy))
+                path.quadTo(float(cx - k), float(cy - k), float(cx), float(cy - r))
+                path.close()
+                cv.drawPath(path, pt)
+            # свечение за звездой
+            pt.setShader(RadialGradient(float(c), float(c), float(R * 0.6),
+                         jarray(jint)([C("#88FFFFFF"), C("#00FFFFFF")]), None, Shader.TileMode.CLAMP))
+            cv.drawCircle(float(c), float(c), float(R * 0.6), pt)
+            pt.setShader(None)
+            star(c - px * 0.04, c + px * 0.03, R * 0.56, 0.16, "#FFFFFF")
+            star(c + R * 0.50, c - R * 0.52, R * 0.22, 0.2, "#F2FFFFFF")
+            star(c + R * 0.46, c + R * 0.55, R * 0.12, 0.2, "#CCFFFFFF")
+            iv = ImageView(act)
+            iv.setImageBitmap(bmp)
+            iv.setScaleType(ImageView.ScaleType.FIT_XY)
+            self._breathe(iv)
+            return iv
+        except Exception:
+            tv = TextView(act)
+            tv.setText("✦")
+            tv.setGravity(Gravity.CENTER)
+            tv.setTextSize(2, size * 0.45)
+            tv.setTextColor(C("#FFFFFF"))
+            tv.setBackground(make_bg(act, grad=(th["accent"], th["accent2"]), oval=True))
+            return tv
+
+    def _breathe(self, v, lo=0.94, hi=1.07):
+        """Значок плавно «дышит» и чуть покачивается, пока он на экране."""
+        import random
+
+        def step(up=True):
+            try:
+                if not v.isAttachedToWindow() and getattr(v, "_seen", False):
+                    return
+                if v.isAttachedToWindow():
+                    v._seen = True
+                sc = hi if up else lo
+                v.animate().scaleX(sc).scaleY(sc).rotation(6.0 if up else -6.0).setDuration(1800) \
+                    .setInterpolator(AccelerateDecelerateInterpolator()).start()
+                _post(lambda: step(not up), 1850)
+            except Exception:
+                pass
+        _post(step, random.randint(200, 1200))
+
+    def _undo_btn(self, act, th, cb):
+        """Круглая кнопка «отменить» с нарисованной стрелкой (только заливка, как у звезды)."""
+        try:
+            import math
+            d = act.getResources().getDisplayMetrics().density
+            px = max(16, int(22 * d))
+            k = px / 24.0
+            bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            cv = Canvas(bmp)
+            pt = Paint()
+            pt.setAntiAlias(True)
+            pt.setStyle(Paint.Style.FILL)
+            pt.setColor(jint(C(th["text"])))
+            cx, cy, r = 12.5 * k, 13.5 * k, 6.2 * k
+            w = 1.15 * k
+            a0 = 235.0
+            ang = a0
+            while ang <= 485.0:
+                x = cx + r * math.cos(math.radians(ang))
+                y = cy + r * math.sin(math.radians(ang))
+                cv.drawCircle(float(x), float(y), float(w), pt)
+                ang += 3.0
+            t = math.radians(a0)
+            sx, sy = cx + r * math.cos(t), cy + r * math.sin(t)
+            dx, dy = math.sin(t), -math.cos(t)
+            nx, ny = -dy, dx
+            path = Path()
+            path.moveTo(float(sx + dx * 4.2 * k), float(sy + dy * 4.2 * k))
+            path.lineTo(float(sx - dx * 1.6 * k + nx * 3.6 * k), float(sy - dy * 1.6 * k + ny * 3.6 * k))
+            path.lineTo(float(sx - dx * 1.6 * k - nx * 3.6 * k), float(sy - dy * 1.6 * k - ny * 3.6 * k))
+            path.close()
+            cv.drawPath(path, pt)
+            iv = ImageView(act)
+            iv.setImageBitmap(bmp)
+            iv.setScaleType(ImageView.ScaleType.CENTER)
+            iv.setBackground(make_bg(act, color=th["surface2"], oval=True, stroke=mix(th["border"], th["surface2"], 0.4), stroke_dp=1))
+            iv.setOnClickListener(_Click(cb))
+            return iv
+        except Exception as e:
+            try:
+                self._toast("Иконка отмены: %s" % e)
+            except Exception:
+                pass
+            tv = self._icon_btn(act, "↶", th, cb)
+            tv.setBackground(make_bg(act, color=th["surface2"], oval=True, stroke=mix(th["border"], th["surface2"], 0.4), stroke_dp=1))
+            return tv
+
+    def _card_btn(self, act, emoji, text, th, cb):
+        D = lambda v: dp(act, v)
+        row = LinearLayout(act)
+        row.setOrientation(0)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        row.setPadding(D(10), D(10), D(14), D(10))
+        row.setBackground(make_bg(act, grad=(mix(th["surface"], th["accent"], 0.24), mix(th["surface"], th["accent2"], 0.10)),
+                                  radius=20, stroke=mix(th["border"], th["accent"], 0.55), stroke_dp=1))
+        row.setElevation(float(D(3)))
+        ic = TextView(act)
+        ic.setText(emoji)
+        ic.setGravity(Gravity.CENTER)
+        ic.setTextSize(2, 18.0)
+        ic.setIncludeFontPadding(False)
+        ic.setBackground(make_bg(act, grad=(th["accent"], th["accent2"]), oval=True))
+        row.addView(ic, LinearLayout.LayoutParams(D(38), D(38)))
+        tv = TextView(act)
+        tv.setText(text)
+        tv.setTextSize(2, 13.5)
+        tv.setTypeface(Typeface.DEFAULT_BOLD)
+        tv.setTextColor(C(th["text"]))
+        tv.setPadding(D(10), 0, 0, 0)
+        tv.setSingleLine(True)
+        row.addView(tv, LinearLayout.LayoutParams(0, -2, 1.0))
+        row.setOnClickListener(_Click(cb))
+        return row
+
+    def _thumb_path(self, aid):
+        return os.path.join(self._data_dir(), "thumb_%s.jpg" % aid)
+
+    def _save_thumb(self, a):
+        try:
+            bmp = a.get("bmp")
+            raw = None
+            if bmp is None and a.get("data"):
+                raw = base64.b64decode(a["data"])
+                bmp = BitmapFactory.decodeByteArray(raw, 0, len(raw))
+            if bmp is None:
+                return
+            w, h = int(bmp.getWidth()), int(bmp.getHeight())
+            sc = min(1.0, 640.0 / max(w, h))
+            t = Bitmap.createScaledBitmap(bmp, max(1, int(w * sc)), max(1, int(h * sc)), True) if sc < 1.0 else bmp
+            from java.io import FileOutputStream
+            fo = FileOutputStream(self._thumb_path(a["id"]))
+            t.compress(Bitmap.CompressFormat.JPEG, 80, fo)
+            fo.close()
+        except Exception:
+            pass
+
+    def _thumb(self, a):
+        b = self._blobs.get(a.get("id"))
+        if b is not None and b.get("bmp") is not None:
+            return b["bmp"]
+        if a.get("kind") != "image":
+            return None
+        try:
+            pth = self._thumb_path(a.get("id"))
+            if os.path.exists(pth):
+                return BitmapFactory.decodeFile(pth)
+        except Exception:
+            pass
+        return None
+
+    def _pop(self, v, dx=0):
+        """Появление: подъём + сдвиг сбоку + лёгкое увеличение с мягким отскоком."""
+        try:
+            v.setAlpha(0.0)
+            v.setTranslationY(float(dp(self._ctx, 16)))
+            v.setTranslationX(float(dp(self._ctx, dx)))
+            v.setScaleX(0.94)
+            v.setScaleY(0.94)
+            v.animate().alpha(1.0).translationY(0.0).translationX(0.0).scaleX(1.0).scaleY(1.0).setDuration(380).setInterpolator(OvershootInterpolator(0.9)).start()
+        except Exception:
+            pass
+
+    def _press(self, v):
+        """Эффект нажатия: кнопка слегка вдавливается и пружинит обратно."""
+        def f(view, e):
+            try:
+                a = e.getAction()
+                if a == 0:
+                    view.animate().scaleX(0.92).scaleY(0.92).setDuration(90).start()
+                elif a in (1, 3):
+                    view.animate().scaleX(1.0).scaleY(1.0).setDuration(220).setInterpolator(OvershootInterpolator(2.5)).start()
+            except Exception:
+                pass
+            return False
+        v.setOnTouchListener(_Touch(f))
+
+    def _ambient(self, ui, dot, halo, line, av, n=0):
+        """Фоновая «жизнь» шапки: радар у индикатора онлайн, дыхание линии, парящий аватар."""
+        if self.ui is not ui:
+            return
+        try:
+            up = (n % 2 == 0)
+            halo.animate().cancel()
+            halo.setScaleX(1.0)
+            halo.setScaleY(1.0)
+            halo.setAlpha(0.6)
+            halo.animate().scaleX(2.6).scaleY(2.6).alpha(0.0).setDuration(1500).start()
+            line.animate().alpha(0.95 if up else 0.5).setDuration(1100).start()
+            av.animate().translationY(float(-dp(self._ctx, 2)) if up else 0.0).setDuration(1100).setInterpolator(AccelerateDecelerateInterpolator()).start()
+        except Exception:
+            return
+        _post(lambda: self._ambient(ui, dot, halo, line, av, n + 1), 1600)
+
+    def _sweep(self, ui, shine):
+        """Блик пробегает по цветной линии под шапкой."""
+        if self.ui is not ui:
+            return
+        try:
+            shine.animate().cancel()
+            shine.setTranslationX(float(-dp(self._ctx, 120)))
+            shine.animate().translationX(float(ui["W"])).setDuration(1400).setInterpolator(AccelerateDecelerateInterpolator()).start()
+        except Exception:
+            return
+        _post(lambda: self._sweep(ui, shine), 4200)
+
+    def _make_bg_layer(self, act, th, dm):
+        """Слой за сообщениями: мягкие светящиеся шары и звёздочки."""
+        import random
+        D = lambda v: dp(act, v)
+        W, H = int(dm.widthPixels), int(dm.heightPixels * 0.6)
+        layer = FrameLayout(act)
+        orbs, stars = [], []
+        for col, size, al in ((th["accent"], 320, 0.75), (th["accent2"], 260, 0.60), (th["accent"], 220, 0.55)):
+            v = View(act)
+            try:
+                rgb = col.lstrip("#")[-6:]
+                g = GradientDrawable()
+                g.setGradientType(GradientDrawable.RADIAL_GRADIENT)
+                g.setGradientRadius(float(D(size) / 2.0))
+                g.setColors(jarray(jint)([C("#CC" + rgb), C("#00" + rgb)]))
+                v.setBackground(g)
+            except Exception:
+                pass
+            v.setAlpha(al)
+            v.setTranslationX(float(random.randint(-int(W * 0.2), int(W * 0.7))))
+            v.setTranslationY(float(random.randint(0, int(H * 0.6))))
+            layer.addView(v, FrameLayout.LayoutParams(D(size), D(size)))
+            orbs.append(v)
+        glyphs = ("✦", "✧", "✦", "⋆", "·", "✶", "•")
+        for k in range(26):
+            t = TextView(act)
+            big = k < 8
+            t.setText(random.choice(("✦", "✧", "✶")) if big else random.choice(("⋆", "·", "•", "✧")))
+            t.setTextSize(2, float(random.choice((10, 12, 14, 16)) if big else random.choice((6, 8, 9, 10))))
+            t.setTextColor(C(random.choice(("#FFFFFF", "#FFFFFF", th["accent2"], mix("#FFFFFF", th["accent"], 0.4)))))
+            try:
+                t.setShadowLayer(float(D(6)), 0.0, 0.0, C(th["accent2"]))
+            except Exception:
+                pass
+            t.setAlpha(0.0)
+            t.setTranslationX(float(random.randint(4, max(10, W - 24))))
+            t.setTranslationY(float(random.randint(4, max(10, int(dm.heightPixels * 0.62) - 24))))
+            layer.addView(t, FrameLayout.LayoutParams(-2, -2))
+            stars.append(t)
+        # падающая звезда
+        sh = View(act)
+        try:
+            sg = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                                  jarray(jint)([C("#00FFFFFF"), C("#FFFFFFFF")]))
+            sg.setCornerRadius(float(D(2)))
+            sh.setBackground(sg)
+        except Exception:
+            pass
+        sh.setAlpha(0.0)
+        sh.setRotation(28.0)
+        layer.addView(sh, FrameLayout.LayoutParams(D(70), D(2)))
+        stars.append(sh)
+        return layer, orbs, stars
+
+    def _drift(self, ui, orbs):
+        """Шары медленно плывут по экрану."""
+        if self.ui is not ui:
+            return
+        import random
+        W = int(ui["W"])
+        H = int(self._ctx.getResources().getDisplayMetrics().heightPixels * 0.6)
+        dur = random.randint(7000, 10000)
+        for v in orbs:
+            try:
+                v.animate().translationX(float(random.randint(-int(W * 0.25), int(W * 0.75)))) \
+                    .translationY(float(random.randint(-int(H * 0.05), int(H * 0.6)))) \
+                    .alpha(random.choice((0.30, 0.45, 0.6))).setDuration(dur) \
+                    .setInterpolator(AccelerateDecelerateInterpolator()).start()
+            except Exception:
+                pass
+        _post(lambda: self._drift(ui, orbs), dur)
+
+    def _twinkle(self, ui, stars):
+        """У каждой звезды свой ритм мерцания + редкая падающая звезда."""
+        if self.ui is not ui or not stars:
+            return
+        import random
+        shooter, field = stars[-1], stars[:-1]
+        W = int(ui["W"])
+        H = int(self._ctx.getResources().getDisplayMetrics().heightPixels * 0.6)
+
+        def loop(st):
+            if self.ui is not ui:
+                return
+            try:
+                peak = random.choice((0.5, 0.7, 0.9, 1.0))
+                up = random.randint(900, 2200)
+                down = random.randint(1200, 2800)
+                sc = random.choice((1.0, 1.15, 1.3))
+                if random.random() < 0.25:
+                    st.setTranslationX(float(random.randint(4, max(10, W - 24))))
+                    st.setTranslationY(float(random.randint(4, max(10, H - 24))))
+                st.animate().alpha(peak).scaleX(sc).scaleY(sc).rotation(random.choice((-20.0, 0.0, 20.0))) \
+                    .setDuration(up).setInterpolator(AccelerateDecelerateInterpolator()).start()
+                _post(lambda: st.animate().alpha(random.choice((0.0, 0.0, 0.12))).scaleX(0.6).scaleY(0.6)
+                      .setDuration(down).setInterpolator(AccelerateDecelerateInterpolator()).start(), up)
+                _post(lambda: loop(st), up + down + random.randint(0, 1500))
+            except Exception:
+                pass
+
+        for st in field:
+            _post(lambda s_=st: loop(s_), random.randint(0, 2600))
+
+        def shoot():
+            if self.ui is not ui:
+                return
+            try:
+                x0 = random.randint(int(W * 0.1), int(W * 0.7))
+                y0 = random.randint(0, int(H * 0.35))
+                shooter.animate().cancel()
+                shooter.setTranslationX(float(x0))
+                shooter.setTranslationY(float(y0))
+                shooter.setAlpha(0.0)
+                shooter.animate().alpha(0.9).translationX(float(x0 + 200)).translationY(float(y0 + 110)) \
+                    .setDuration(650).setInterpolator(AccelerateInterpolator()).start()
+                _post(lambda: shooter.animate().alpha(0.0).setDuration(250).start(), 450)
+            except Exception:
+                pass
+            _post(shoot, random.randint(6000, 12000))
+        _post(shoot, 3000)
+
+    def _ai_avatar(self, act, th, size=26):
+        av = self._gem(act, th, size)
+        alp = LinearLayout.LayoutParams(dp(act, size), dp(act, size))
+        alp.setMargins(0, dp(act, 2), dp(act, 8), 0)
+        return av, alp
+
+    def _attach_keyboard_resize(self, act, outer, spacer, base_height_px):
+        """Окно во всю высоту: систему ресайзит его над клавиатурой. Мы лишь один раз при
+        открытии/закрытии клавиатуры меняем высоту верхней прозрачной «прокладки» (окно и IME не трогаем)."""
+        st = {"full": 0, "kb": None}
+
+        def on_layout():
+            if self.ui is None or self._dlg is None:
+                return
+            h = int(outer.getHeight())
+            if h <= 0:
+                return
+            if h > st["full"]:
+                st["full"] = h
+            kb = (st["full"] - h) > dp(act, 120)
+            if st["kb"] is kb:
+                return
+            st["kb"] = kb
+            target = dp(act, 28) if kb else max(0, st["full"] - base_height_px)
+            lp = spacer.getLayoutParams()
+            if lp is not None and int(lp.height) != target:
+                lp.height = target
+                spacer.setLayoutParams(lp)
+            self._scroll_bottom()
+            if kb:
+                def reattach():
+                    try:
+                        inp = self.ui["inp"]
+                        if inp.hasFocus() or inp.isFocused():
+                            imm = act.getSystemService(Context.INPUT_METHOD_SERVICE)
+                            imm.restartInput(inp)
+                        else:
+                            inp.requestFocus()
+                    except Exception:
+                        pass
+                _post(reattach, 120)
+
+        listener = _GlobalLayout(on_layout)
+        outer.getViewTreeObserver().addOnGlobalLayoutListener(listener)
+        self._kb_listener = listener
+        self._kb_view = outer
+
+    def _detach_keyboard_resize(self):
+        try:
+            if self._kb_view is not None and self._kb_listener is not None:
+                self._kb_view.getViewTreeObserver().removeOnGlobalLayoutListener(self._kb_listener)
+        except Exception:
+            pass
+        self._kb_listener = None
+        self._kb_view = None
+
+    def open_chat(self):
+        try:
+            self._open_chat_impl()
+        except Exception as e:
+            tb = traceback.format_exc().strip().splitlines()
+            try:
+                self._toast(("Ошибка окна: %s | %s" % (e, tb[-3] if len(tb) >= 3 else ""))[:300])
+            except Exception:
+                pass
+
+    def _open_chat_impl(self):
+        try:
+            if self._dlg is not None and self._dlg.isShowing():
+                return
+        except Exception:
+            self._dlg = None
+        frag = get_last_fragment()
+        act = frag.getParentActivity() if frag else None
+        if act is None:
+            return
+        th = self._theme()
+        fs = self._int("font_size", 15, 11, 24)
+        rad = max(30, self._int("win_radius", 24, 0, 40))
+        dm = act.getResources().getDisplayMetrics()
+        D = lambda v: dp(act, v)
+        self._ctx, self._th, self._fs = act, th, fs
+
+        dlg = Dialog(act)
+        dlg.requestWindowFeature(1)
+
+        root = LinearLayout(act)
+        root.setOrientation(1)
+        root.setBackground(make_bg(act, color=th["bg"], radius=[rad, rad, 0, 0], stroke=th["border"], stroke_dp=1))
+        root.setFocusable(True)
+        root.setFocusableInTouchMode(True)
+
+        # --- верхняя ручка (drag pill)
+        handle_wrap = LinearLayout(act)
+        handle_wrap.setOrientation(0)
+        handle_wrap.setGravity(Gravity.CENTER)
+        handle_wrap.setPadding(0, D(12), 0, D(10))
+        hdr_top = mix(th["surface"], th["accent"], 0.38)
+        handle_wrap.setBackground(make_bg(act, color=hdr_top, radius=[rad, rad, 0, 0]))
+        handle = View(act)
+        handle.setBackground(make_bg(act, color=mix(th["sub"], hdr_top, 0.45), radius=4))
+        handle_wrap.addView(handle, LinearLayout.LayoutParams(D(44), D(5)))
+        root.addView(handle_wrap, LinearLayout.Layo
